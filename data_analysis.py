@@ -12,12 +12,14 @@ from matplotlib import pyplot as plt
 from matplotlib.axes import Axes
 from matplotlib.figure import Figure
 from matplotlib.patches import Rectangle
+from matplotlib.ticker import MaxNLocator
 from plotly import graph_objects as go
 
+from scipy.spatial import cKDTree
+import scipy.sparse as sp
+
 OVERSHOOT_PROPERTIES = ["T_lim", "T_peak", "t_conv"]
-FOLDER = Path(
-    r"C:\Users\lukas\Documents\PhD\Paper 1\numerical_data\results\strengths\2026-11-04_3"
-)
+
 TEMP_INPUT_PATH = Path(r"temp_input\Tpeak_tconv_values\temp_input_values.txt")
 INFLUENCE_OUTPUT_DIR = Path(
     r"C:\Users\lukas\Documents\PhD\Paper 1\numerical_data\analysis_results\Causal Effect"
@@ -26,16 +28,19 @@ OUTPUT_DIR = Path(r"C:\Users\lukas\Documents\PhD\Paper 1\Paper\figures")
 
 plt.rcParams.update({
     "text.usetex": True,
-    "font.family": "sans-serif",
+    "font.family": "serif",
     "font.serif": ["Computer Modern"],
     "font.sans-serif": ["Latin Modern"],
-    "axes.labelsize": 10,
-    "font.size": 10,
-    "legend.fontsize": 10,
-    "xtick.labelsize": 10,
-    "ytick.labelsize": 10,
-    "ytick.direction": "out",
-    "xtick.direction": "out",
+    "font.size": 8,
+    "axes.labelsize": 8,
+    "xtick.labelsize": 7,
+    "ytick.labelsize": 7,
+    "legend.fontsize": 7,
+    "axes.linewidth": 0.6,
+    "xtick.major.width": 0.6,
+    "ytick.major.width": 0.6,
+    "xtick.major.size": 2.5,
+    "ytick.major.size": 2.5,
     "figure.constrained_layout.use": True,
     "legend.frameon": False,
     "figure.dpi": 200,
@@ -43,7 +48,13 @@ plt.rcParams.update({
 
 temp_df = pd.read_csv(TEMP_INPUT_PATH, dtype=float, delimiter=" ", comment="#")
 temp_idx_df = temp_df.set_index(OVERSHOOT_PROPERTIES)
-
+KERNELS = {
+    "gaussian":     lambda r: np.exp(-0.5 * r**2),     # bandwidth = sigma, truncated at `truncate` sigmas
+    "epanechnikov": lambda r: 1 - r**2,                # compact, support r < 1
+    "tricube":      lambda r: (1 - r**3) ** 3,
+    "triangular":   lambda r: 1 - r,
+    "box":          lambda r: np.ones_like(r),
+}
 
 @dataclass(frozen=True)
 class FigureSize:
@@ -238,8 +249,244 @@ def prepare_impact_plot(impact_df: pd.DataFrame, t_limits: Iterable[float] | Non
     return MatrixGrid.from_impact_frame(impact_df, t_limits)
 
 
-def temperature_points(df: pd.DataFrame | pd.Series) -> np.ndarray:
+def extract_overshoot_grid(df: pd.DataFrame | pd.Series) -> np.ndarray:
     return df.index.to_frame(index=False)[OVERSHOOT_PROPERTIES].drop_duplicates().to_numpy()
+
+def with_total_count(state_df, threshold=0.0, total_label="total", component_level="component"):
+    """Indicator per component, plus a 'total' component = number of tipped components per sample."""
+    if isinstance(state_df, pd.Series):
+        state_df = state_df.to_frame(state_df.name or "value")
+
+    parts = state_df.drop(total_label, level=component_level, errors="ignore")
+    ind = (parts > threshold).astype(float)            # NaN -> False, as in your (x > 0)
+
+    keys = [n for n in ind.index.names if n != component_level]
+    total = ind.groupby(keys).sum()                    # sum over components, per sample
+    total[component_level] = total_label
+    total = total.set_index(component_level, append=True).reorder_levels(ind.index.names)
+
+    return pd.concat([ind, total]).sort_index()
+
+def smooth_to_grid(
+    state_df,
+    axes: dict,                      # {"T_lim": arr, "T_peak": arr, "t_conv": arr}
+    kernel: str = "epanechnikov",    # any of KERNELS, or "exact" (grid-aligned data only)
+    bandwidth: dict | None = None,   # per axis, in units of grid spacing; 0 = exact match on that axis
+    norm: str = "euclidean",         # or "chebyshev"
+    threshold: float | None = 0.0,   # indicator (value > threshold); None = average raw values
+    group_levels: list | None = None,  # default: all levels except lhc and the properties
+    component_level: str = "component",
+    out_order=("T_peak", "T_lim", "t_conv"),
+    min_weight: float = 1e-12,       # total kernel weight below this -> NaN
+    truncate: float = 3.0,           # gaussian cutoff in sigmas
+    tol: float = 1e-6,               # alignment tolerance (fraction of spacing) for exact matching
+    verbose: bool = True,
+):
+    """
+    Smoothes randomly placed data points to a grid, using a kernel. Kernel "exact" makes it work for grid aligned data.
+    Equivalent to cell clipping with
+    kernel="box",
+    bandwidth={"T_peak": 0.5, "t_conv": 0.5},
+    norm="chebyshev",
+    Args:
+        state_df:
+        axes:
+        kernel:
+        bandwidth:
+        norm:
+        threshold:
+        group_levels:
+        total_label:
+        component_level:
+        out_order:
+        min_weight:
+        truncate:
+        tol:
+        verbose:
+
+    Returns:
+
+    """
+    names = list(axes)
+    axes_arr = {n: np.asarray(axes[n], float) for n in names}
+    spacing = {n: (np.median(np.diff(a)) if len(a) > 1 else 1.0) for n, a in axes_arr.items()}
+
+    # default: T_lim is discrete -> exact match; other axes smooth over one grid spacing
+    bw = {n: (0.0 if n == "T_lim" else 1.0) for n in names}
+    bw.update(bandwidth or {})
+
+    # ---- long-format data with a point id per unique (T_lim, T_peak, t_conv) ----
+    if isinstance(state_df, pd.Series):
+        state_df = state_df.to_frame(state_df.name or "value")
+    idx_names = list(state_df.index.names)
+    df = state_df.reset_index()
+    value_cols = [c for c in df.columns if c not in idx_names]
+    if group_levels is None:
+        group_levels = [n for n in idx_names if n not in names and n != "lhc"]
+
+    grouped = df.groupby(names, sort=True)
+    df["_pid"] = grouped.ngroup()
+    P = grouped.size().index.to_frame(index=False)[names].to_numpy(float)   # (n_pts, 3)
+    G = np.stack(np.meshgrid(*[axes_arr[n] for n in names], indexing="ij"), -1).reshape(-1, len(names))
+
+    # ---- sparse weight matrix W (n_grid x n_pts), built once ----
+    cont = [n for n in names if bw[n] > 0]
+    exact_mode = kernel == "exact" or not cont
+    if exact_mode:
+        cont, exact_axes = names, []
+        scale = np.array([spacing[n] for n in cont])
+        radius, kern = tol, KERNELS["box"]
+        p = np.inf
+    else:
+        exact_axes = [n for n in names if bw[n] == 0]
+        scale = np.array([spacing[n] * bw[n] for n in cont])
+        radius = truncate if kernel == "gaussian" else 1.0
+        kern = KERNELS[kernel]
+        p = np.inf if norm.lower() in ("chebyshev", "inf") else 2
+
+    ci = [names.index(n) for n in cont]
+    pairs = cKDTree(G[:, ci] / scale).sparse_distance_matrix(
+        cKDTree(P[:, ci] / scale), radius, p=p, output_type="ndarray")
+    gi, pj, r = pairs["i"], pairs["j"], pairs["v"]
+
+    for n in exact_axes:                       # discrete axes: require equal values
+        j = names.index(n)
+        keep = np.isclose(G[gi, j], P[pj, j], rtol=0, atol=tol * spacing[n])
+        gi, pj, r = gi[keep], pj[keep], r[keep]
+
+    w = kern(r)
+    keep = w > 0
+    W = sp.csr_matrix((w[keep], (gi[keep], pj[keep])), shape=(len(G), len(P)))
+
+    uncovered = int((np.asarray(W.sum(axis=0)).ravel() == 0).sum())
+    if verbose and uncovered:
+        print(f"Warning: {uncovered} of {len(P)} data points get zero weight in every grid cell "
+              f"(off-grid for kernel='exact', or outside the kernel support).")
+
+    # ---- kernel-weighted mean per group ----
+    def smooth(d, gcols):
+        d = d.copy()
+        gcols = gcols or ["_all"]
+        if "_all" in gcols:
+            d["_all"] = 0
+        v = d[value_cols]
+        v = (v > threshold).astype(float) if threshold is not None else v.astype(float)
+        tmp = pd.concat([d[gcols + ["_pid"]], v], axis=1)
+
+        base = tmp.groupby(gcols).size().index
+        gframe = base.to_frame(index=False)
+        n_g, n_grid = len(gframe), len(G)
+
+        def to_mat(s):
+            return (s.unstack("_pid", fill_value=0)
+                     .reindex(index=base, columns=range(len(P)), fill_value=0)
+                     .to_numpy())
+
+        res = gframe.loc[gframe.index.repeat(n_grid)].reset_index(drop=True)
+        res = pd.concat([res, pd.DataFrame(np.tile(G, (n_g, 1)), columns=names)], axis=1)
+        for c in value_cols:
+            agg = tmp.groupby(gcols + ["_pid"])[c].agg(["sum", "count"])
+            num = (W @ to_mat(agg["sum"]).T).T       # (n_groups, n_grid)
+            den = (W @ to_mat(agg["count"]).T).T
+            with np.errstate(invalid="ignore", divide="ignore"):
+                res[c] = np.where(den > min_weight, num / den, np.nan).ravel()
+        return res.drop(columns="_all", errors="ignore")
+
+    out = smooth(df, list(group_levels))
+
+    order = [n for n in out_order if n in names] + list(group_levels)
+    out = out.set_index(order).sort_index()
+    if verbose:
+        n_nan = int(out[value_cols].isna().any(axis=1).sum())
+        print(f"{n_nan} of {len(out)} (cell, group) entries have no data in range -> NaN")
+    return out
+
+def _value_series(data: pd.DataFrame | pd.Series | str | Path) -> pd.Series:
+    if isinstance(data, (str, Path)):
+        data = load_longform_df(data)
+    if isinstance(data, pd.Series):
+        return data
+    if "values" in data.columns:
+        return data["values"]
+    if data.shape[1] == 1:
+        return data.iloc[:, 0]
+    raise ValueError("timing_dataframe must be a Series, contain a 'values' column, or have exactly one column.")
+
+
+def _timing_series_for_state(
+    timing_dataframe: pd.DataFrame | pd.Series | str | Path,
+    state_series: pd.Series,
+    strength: float,
+) -> pd.Series:
+    timing_series = _value_series(timing_dataframe)
+    if "strength" in timing_series.index.names:
+        timing_series = timing_series.xs(strength, level="strength")
+    timing_series = timing_series.loc[~timing_series.index.duplicated()]
+
+    missing_levels = [level for level in state_series.index.names if level not in timing_series.index.names]
+    if missing_levels:
+        raise ValueError(
+            "timing_dataframe is missing index levels needed to align with state_df: "
+            f"{missing_levels}"
+        )
+
+    extra_levels = [level for level in timing_series.index.names if level not in state_series.index.names]
+    for level in extra_levels:
+        values = timing_series.index.get_level_values(level).unique()
+        if len(values) != 1:
+            raise ValueError(
+                f"timing_dataframe has multiple values for extra level '{level}'. "
+                "Slice timing_dataframe to the same scenario as state_df before calling intervention_matrix()."
+            )
+        timing_series = timing_series.xs(values[0], level=level)
+
+    return timing_series.reorder_levels(state_series.index.names).sort_index()
+
+
+def _reference_timing_index(index: pd.MultiIndex, reference_component: pd.Series) -> pd.MultiIndex:
+    frame = index.to_frame(index=False)
+    frame["component"] = reference_component.to_numpy()
+    return pd.MultiIndex.from_frame(frame[index.names])
+
+
+def _with_amoc_timing_signal(
+    state_series: pd.Series,
+    timing_dataframe: pd.DataFrame | pd.Series | str | Path,
+    strength: float,
+    amoc_timing_mode: str,
+    amoc_timing_cutoff: float | None,
+    amoc_causal_interventions: Iterable[str] = ("GIS", "WAIS"),
+) -> pd.Series:
+    mode = amoc_timing_mode.lower()
+    if mode not in {"fixed_cutoff", "causal_completion"}:
+        raise ValueError("amoc_timing_mode must be 'fixed_cutoff' or 'causal_completion'.")
+    if mode == "fixed_cutoff" and amoc_timing_cutoff is None:
+        raise ValueError("amoc_timing_cutoff is required when amoc_timing_mode='fixed_cutoff'.")
+
+    timing_series = _timing_series_for_state(timing_dataframe, state_series, strength)
+    state_frame = state_series.index.to_frame(index=False)
+    target_mask = state_frame["component"].eq("AMOC")
+    target_mask &= state_frame["state"].eq(1)
+    if mode == "causal_completion":
+        target_mask &= state_frame["intervention"].isin(amoc_causal_interventions)
+
+    target_index = state_series.index[target_mask.to_numpy()]
+    if target_index.empty:
+        return state_series
+
+    amoc_times = timing_series.reindex(target_index)
+    if mode == "fixed_cutoff":
+        tipped = amoc_times.le(float(amoc_timing_cutoff)).fillna(False)
+    else:
+        reference_components = target_index.to_frame(index=False)["intervention"]
+        reference_index = _reference_timing_index(target_index, reference_components)
+        reference_times = timing_series.reindex(reference_index)
+        tipped = (amoc_times.to_numpy() <= reference_times.to_numpy()) & np.isfinite(reference_times.to_numpy())
+        tipped = pd.Series(tipped, index=target_index)
+
+    adjusted_state = state_series.copy()
+    adjusted_state.loc[target_index] = np.where(tipped.to_numpy(), 1, -1)
+    return adjusted_state
 
 
 def overshoot_plot(ax: Axes) -> None:
@@ -300,7 +547,7 @@ def extract_influences(
     if mode not in {"ATE", "PF"}:
         raise ValueError(f"Unknown mode {mode}")
 
-    x_plot = temperature_points(state_series)
+    x_plot = extract_overshoot_grid(state_series)
     influence_depth = x_plot.shape[0] if x_plot.shape[0] < 5 else 1
     if influence_depth == 1 and x_plot.shape[0] >= 5:
         x_plot = x_plot[[0]]
@@ -382,7 +629,7 @@ class AnalysisPlotter:
         vmin = float(np.min(finite_values))
         vmax = float(np.max(finite_values))
         limit = max(abs(vmin), abs(vmax), 0.05)
-        norm = colors.TwoSlopeNorm(vcenter=0, vmin=-limit, vmax=limit)
+        norm = colors.TwoSlopeNorm(vcenter=0, vmin=-limit-0.03, vmax=limit+0.03)
 
         image = None
         for ax, matrix, title in zip(axes_list, matrices, grid.titles):
@@ -411,10 +658,10 @@ class AnalysisPlotter:
             else:
                 cbar_axes = axes_list
             cbar = fig.colorbar(image, ax=cbar_axes)
-            ticks = calculate_clean_ticks(vmin, vmax)
-            cbar.ax.set_yticks(ticks)
+            ticks = calculate_clean_ticks(vmin, vmax, 3)
             cbar.ax.set_ylim(vmin, vmax)
-            cbar.ax.set_yticklabels([f"{tick:.2g}" for tick in ticks])
+            cbar.ax.set_yticks(ticks)
+            # cbar.ax.set_yticklabels([f"{tick:.2g}" for tick in ticks])
             if config.cbar_label:
                 cbar.set_label(config.cbar_label, fontsize="small")
 
@@ -439,26 +686,28 @@ class AnalysisPlotter:
         inset_indicator.rectangle.set(edgecolor="w")
 #        overshoot_plot(overshoot_ax)
 
-    def state_plot(self, state_df: pd.DataFrame | pd.Series, show: bool = True) -> tuple[Figure, list[Axes]]:
-        x_plot = temperature_points(state_df)
+    def state_plot(self, state_df: pd.DataFrame | pd.Series, show: bool = True, random_overshoot=False) -> tuple[Figure, list[Axes]]:
+        if random_overshoot:
+            axes = {"T_lim": np.arange(0, 2.1, 1),
+                    "T_peak": np.arange(2, 6.1, 1/3*0.75),
+                    "t_conv": np.arange(100, 1001, 50*0.75)}
+            kernel = "epanechnikov"
+        else:
+            axes = {"T_lim": state_df.index.get_level_values("T_lim").unique(),
+                    "T_peak": state_df.index.get_level_values("T_peak").unique(),
+                    "t_conv": state_df.index.get_level_values("t_conv").unique()}
+            kernel = "exact"
+        state_df = with_total_count(state_df)
+        state_df = smooth_to_grid(state_df, axes, threshold=None,
+                                  kernel=kernel, bandwidth={"T_lim": 1, "T_peak": 1.1/0.75, "t_conv": 1.1/0.75})
         cfgs: dict[str, MatrixGrid] = {}
-        strengths = state_df.index.get_level_values("strength").unique()
 
         for component in state_df.index.get_level_values("component").unique():
-            y_grid = {}
-            for strength in strengths:
-                component_series = state_df.xs((strength, component), level=["strength", "component"])
-                if component == "total":
-                    y_grid[strength] = component_series.groupby(OVERSHOOT_PROPERTIES).mean()
-                else:
-                    y_grid[strength] = (component_series > 0).groupby(OVERSHOOT_PROPERTIES).mean()
-                print(f"{component},{strength}: {np.mean(y_grid[strength]):.2f}")
+            comp = state_df.xs(component, level="component")
+            impact = (comp.xs(1.0, level="strength") - comp.xs(0.0, level="strength"))
+            impact = impact.iloc[:, 0].rename("value").dropna()  # drop empty cells
 
-            impact_component = y_grid[1.0] - y_grid[0.0]
-            impact_df = pd.DataFrame(
-                {"value": impact_component},
-                index=pd.MultiIndex.from_arrays(x_plot.T, names=OVERSHOOT_PROPERTIES),
-            )
+            impact_df = impact.to_frame()  # index = (T_lim, T_peak, t_conv)
             cfgs[component] = prepare_impact_plot(impact_df, t_limits=[0, 1, 2])
 
         total_titles = [f"{chr(97 + i)}) {title}" for i, title in enumerate(cfgs["total"].titles)]
@@ -471,7 +720,8 @@ class AnalysisPlotter:
                 size=FigureSize("article"),
                 xlabel="Convergence time / a",
                 ylabel=r"Peak temperature / $^\circ C$",
-                cbar_label=r"Impact on \# tipped",
+                cbar_label=r"Impact on total",
+                cmap="seismic"
             ),
         )
 
@@ -482,7 +732,7 @@ class AnalysisPlotter:
         vmin = float(np.min(finite))
         vmax = float(np.max(finite))
         limit = max(float(np.nanmax(np.abs(finite))), 0.05)
-        norm = colors.TwoSlopeNorm(vcenter=0, vmin=-limit, vmax=limit)
+        norm = colors.TwoSlopeNorm(vcenter=0, vmin=-limit-0.03, vmax=limit+0.03)
 
         image = None
         for i, (ax, component) in enumerate(zip(axes[3:], elements)):
@@ -490,19 +740,18 @@ class AnalysisPlotter:
                 cfgs[component].matrices[tlim_index],
                 origin="lower",
                 aspect="auto",
-                cmap="managua",
+                cmap="seismic",
                 norm=norm,
             )
             ax.set_title(f"{chr(100 + i)}) {component}", loc="left", fontsize="medium")
-
         if image is not None:
             colorbar = fig.colorbar(image, ax=axes[3:])
             colorbar.set_label("Impact on element", fontsize="small")
-            colorbar.ax.set_ylim(vmin - 0.03, vmax)
-            ticks = calculate_clean_ticks(vmin, vmax)
+            colorbar.ax.set_ylim(vmin, vmax)
+            ticks = calculate_clean_ticks(vmin, vmax, 3)
             colorbar.ax.set_yticks(ticks[np.isfinite(ticks)])
 
-        self.plot_overshoot_inset(axes[-1])
+        #self.plot_overshoot_inset(axes[-1])
         if show:
             plt.show()
         return fig, axes
@@ -537,7 +786,7 @@ class AnalysisPlotter:
             plt.setp(total_ax.get_yticklabels(), visible=False)
 
             self._configure_influence_colorbar(fig, component_heatmap, comp_cmap_ax, component_values, config.mode, 4)
-            self._configure_influence_colorbar(fig, total_heatmap, total_cmap_ax, total_values, config.mode, 3)
+            self._configure_influence_colorbar(fig, total_heatmap, total_cmap_ax, total_values, config.mode, 4)
 
             if config.plotname:
                 # fig.suptitle(f"Causal effect on {config.plotname} trajectory, ", fontsize="medium")
@@ -555,47 +804,58 @@ class AnalysisPlotter:
     ) -> tuple[Figure, go.Figure]:
         state_series = state_df[config.time].drop(labels="NINO", level="component", errors="ignore")
         tip_series = state_series > 0
+        n_rows = len(config.combinations)
+
+        # PRB single column: 3 3/8 in wide, text-sized (8 pt) labels, vector output.
+
+        fig_width, _ = FigureSize("prb").inches()
+        fig_height = 1.15 * n_rows + 0.45  # per-row height plus room for the shared legend
+
         fig, axes = plt.subplots(
-            nrows=len(config.combinations),
+            nrows=n_rows,
             ncols=2,
-            sharex=True,
             sharey=True,
-            figsize=FigureSize("article", subplots=(len(config.combinations), 2)).inches(),
+            figsize=(fig_width, fig_height),
+            layout="constrained",
         )
         axes = np.atleast_2d(axes)
-        rows = []
+        y_top = 0.0
 
         for row_index, transition in enumerate(config.combinations):
             for strength in [0.0, 1.0]:
                 ax = axes[row_index, int(strength)]
-                matrix = transition_matrix(tip_series, transition, strength)
-                ax.imshow(matrix, cmap="plasma", vmin=0, vmax=1)
-                ax.set_xticks(
-                    np.arange(2),
-                    labels=["B stable\nif A tiped", "B tips\nif A tiped"],
-                    rotation=90,
-                    fontsize="small",
-                )
-                ax.set_yticks(
-                    np.arange(2),
-                    labels=["B stable\nif A stable", "B tips\nif A stable"],
-                    rotation=0,
-                    fontsize="small",
-                )
-                for i in range(2):
-                    for j in range(2):
-                        ax.text(j, i, fr"{100 * matrix[i, j]:.0f}\%", ha="center", va="center")
-            rows.append(f"{transition.intervention} on {transition.component}")
+                M = transition_matrix(tip_series, transition, strength)
+                p_dest, p_prot, p_always = M[0, 1], M[1, 0], M[1, 1]
+                y_top = max(y_top, p_always + max(p_dest, p_prot))
 
-        self._label_network_axes(axes, rows)
-        plt.tight_layout(w_pad=1.1)
-        fig.subplots_adjust(wspace=0.1)
+                ax.bar([0, 1], [p_always] * 2, color="0.6", width=0.7, label="Independent")
+                ax.bar(0, p_prot, bottom=p_always, color="tab:blue", width=0.7, label="Protective")
+                ax.bar(1, p_dest, bottom=p_always, color="tab:red", width=0.7, label="Destabilizing")
+
+                # Horizontal axis: the cause (intervened component).
+                ax.set_xlim(-0.6, 1.6)
+                ax.set_xticks([0, 1], labels=["stable", "tipped"])
+                ax.set_xlabel(transition.intervention, labelpad=1)
+                # Vertical axis: the component acted on (left column only, y is shared).
+                ax.yaxis.set_major_locator(MaxNLocator(nbins=3))
+                if strength == 0.0:
+                    ax.set_ylabel(rf"$P(\mathrm{{{transition.component}}}\ \mathrm{{tips}})$")
+
+        axes[0, 0].set_ylim(0, 1.05 * y_top)  # y is shared
+        handles, labels = axes[0, 0].get_legend_handles_labels()
+        fig.legend(handles, labels, loc="outside lower center", ncols=3, frameon=False, handlelength=1.2,
+                   columnspacing=1.2, handletextpad=0.5)
+        self._label_network_axes(axes)
+        fig.get_layout_engine().set(w_pad=0.03, h_pad=0.03, wspace=0.04, hspace=0.06)
+
         sankey_fig = self.sankey(tip_series, config.sankey_transition, config.sankey_strength)
+        if config.output_dir:
+            config.output_dir.mkdir(parents=True, exist_ok=True)
+            for ext in ("pdf", "png"):
+                fig.savefig(config.output_dir / f"transfer_matrix,{config.plotname}.{ext}")
         if show:
             plt.show()
             sankey_fig.show()
-        if config.output_dir:
-            fig.savefig(config.output_dir / f"transfer_matrix,{config.plotname}.png")
         return fig, sankey_fig
 
     def sankey(self, tip_series: pd.Series, transition: NetworkTransition, strength: float) -> go.Figure:
@@ -672,37 +932,18 @@ class AnalysisPlotter:
         else:
             cbar.ax.set_yticks(ticks, labels=np.round(ticks, 2))
 
-    def _label_network_axes(self, axes: np.ndarray, rows: list[str]) -> None:
-        pad = 5
-        cols = ["Pairwise Effect", "Network Effect"]
+    def _label_network_axes(self, axes: np.ndarray) -> None:
+        cols = ["Pairwise effect", "Network effect"]
         for ax, col in zip(axes[0], cols):
             ax.annotate(
                 col,
                 xy=(0.5, 1),
-                xytext=(0, pad),
+                xytext=(0, 3),
                 xycoords="axes fraction",
                 textcoords="offset points",
-                size="small",
                 ha="center",
                 va="baseline",
             )
-
-        for ax, row in zip(axes[:, 0], rows):
-            ax.annotate(
-                row,
-                xy=(0, 0.5),
-                xytext=(-ax.yaxis.labelpad + pad, 0),
-                xycoords=ax.yaxis.label,
-                textcoords="offset points",
-                size="small",
-                ha="right",
-                va="center",
-                rotation="vertical",
-            )
-        for ax in axes[:, 0]:
-            ax.set_anchor("E")
-        for ax in axes[:, 1]:
-            ax.set_anchor("W")
 
 
 def transition_matrix(tip_series: pd.Series, transition: NetworkTransition, strength: float) -> np.ndarray:
@@ -733,9 +974,9 @@ def plot_influence_matrix(
     return AnalysisPlotter().plot_influence_matrix(influence_matrix, components, interventions, config)
 
 
-def state_plot(state_df: pd.DataFrame | pd.Series, show: bool = True, time = 50_000) -> tuple[Figure, list[Axes]]:
+def state_plot(state_df: pd.DataFrame | pd.Series, show: bool = True, time = 50_000, random_overshoot=False) -> tuple[Figure, list[Axes]]:
     state_series = state_df[time]
-    return AnalysisPlotter().state_plot(state_series, show=show)
+    return AnalysisPlotter().state_plot(state_series, show=show, random_overshoot=random_overshoot)
 
 
 def intervention_matrix(
@@ -743,13 +984,39 @@ def intervention_matrix(
     time: int = 50_000,
     mode: str = "PF",
     show: bool = True,
+    timing_dataframe: pd.DataFrame | pd.Series | str | Path | None = None,
+    amoc_timing_mode: str | None = None,
+    amoc_timing_cutoff: float | None = None,
+    amoc_causal_interventions: Iterable[str] = ("GIS", "WAIS"),
 ) -> list[Figure]:
+    """
+    Plot the intervention matrix.
+
+    If ``amoc_timing_mode`` is set, AMOC's tipped/stable signal is taken from
+    ``timing_dataframe`` instead of the final state. In ``fixed_cutoff`` mode,
+    AMOC counts as tipped when its tipping time is at or before
+    ``amoc_timing_cutoff``. In ``causal_completion`` mode, AMOC counts as tipped
+    when it tips at or before the corresponding causal GIS/WAIS tipping time.
+    """
+    if amoc_timing_mode is not None and timing_dataframe is None:
+        raise ValueError("timing_dataframe is required when amoc_timing_mode is set.")
+
+    strength = 0.0
     state_df = (
         state_df
         .drop(labels="REEF", level="component", errors="ignore")
         .drop(labels="REEF", level="intervention", errors="ignore")
     )
-    state_series = state_df[time].xs(1.0, level="strength")
+    state_series = state_df[time].xs(strength, level="strength")
+    if amoc_timing_mode is not None:
+        state_series = _with_amoc_timing_signal(
+            state_series,
+            timing_dataframe,
+            strength,
+            amoc_timing_mode,
+            amoc_timing_cutoff,
+            amoc_causal_interventions,
+        )
     components = state_series.index.get_level_values("component").unique()
     if "total" in components:
         components = components.drop("total").append(pd.Index(["total"]))
@@ -792,10 +1059,20 @@ def sankey(
 
 def main() -> None:
     state_df = load_longform_df(FOLDER / "dataframe.csv")
-    # state_plot(state_df)
-    # intervention_matrix(state_df ,mode="ATE")
-    # network_effects(state_df)
-
+    timing_df = load_longform_df(FOLDER / "timing_dataframe.csv")
+    # Using external forcings, t_conv means something different and gets used up here
+    # state_df = state_df.xs("HL", level="t_conv")
+    # timing_df = timing_df.xs("HL", level="t_conv")
+    # OVERSHOOT_PROPERTIES.remove("t_conv")
+    state_plot(state_df, random_overshoot=True, time=50_000)
+    # intervention_matrix(state_df ,mode="ATE", amoc_timing_mode="fixed_cutoff", amoc_timing_cutoff=100000,
+    #                     timing_dataframe=timing_df)
+    # fig = network_effects(state_df)[0]
+    # fig.savefig(OUTPUT_DIR / "network_effects.pdf")
 
 if __name__ == "__main__":
+    FOLDER = Path(
+        r"C:\Users\lukas\Documents\PhD\Paper 1\numerical_data\results\strengths\2026-11-26_1"
+    )
     main()
+    # additional AMOC tipping by GIS occurs in 0.33 cases after 500a but in 0.57 at simulation end

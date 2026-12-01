@@ -30,7 +30,7 @@ ELEMENTS["pf_AWSI_to_GIS"] = [1, 2]
 # TO AMOC
 ELEMENTS["pf_GIS_to_AMOC"] = [1., 10.]
 ELEMENTS["pf_NINO_to_AMOC"] = [0.5, 2]
-ELEMENTS["pf_WAIS_to_AMOC"] = [0.6, 1] # reaching 0.3 is effectively impossible. Also, weak, but stabilizing influence in GTPR2025
+ELEMENTS["pf_WAIS_to_AMOC"] = [0.3, 3] #Also, weak, but stabilizing influence in GTPR2025
 ELEMENTS["pf_PERM_to_AMOC"] = [1, 1.5]
 ELEMENTS["pf_AWSI_to_AMOC"] = [1, 3]
 # elements["pf_ASSI_to_AMOC"] = [0.1, 0.5]
@@ -68,7 +68,7 @@ def update_limits():
         json.dump(ELEMENTS, file)
 
 
-def main():
+def sample_parameters(n_samples=100):
     """
     Latin hypercube sampling
     """
@@ -80,7 +80,7 @@ def main():
     is_log = np.array([name.startswith("pf") for name in names])
 
     # Unit hypercube samples, shape (10_000, n_dims)
-    points = qmc.LatinHypercube(d=len(names)).random(10_000)
+    points = qmc.LatinHypercube(d=len(names)).random(n_samples)
 
     # Work in log10 space for log columns, linear space for the rest.
     # The inner np.where keeps non-log bounds (which may be <= 0) out of np.log10.
@@ -93,14 +93,54 @@ def main():
     # Exponentiate only the log columns
     scaled[:, is_log] = 10 ** scaled[:, is_log]
 
-    pd.DataFrame(scaled, columns=names).to_csv("latin_prob.txt", index=False)
+    scaled_df = pd.DataFrame(scaled, columns=names)
+
+    return scaled_df
+
+def average_interaction_strengths(df=None):
+    from earth_sys.timing import individual_timescales
+    if not isinstance(df, pd.DataFrame):
+        df = sample_parameters(1000)
+    connection_names = df.columns[df.columns.str.startswith("pf")]
+    pfs = df[connection_names]
+    calibration_df = pd.read_csv(r"..\calibrations\interaction_calibration.csv", header=[0, 1], index_col=0)
+    niki = pd.DataFrame({"GIS_to_AMOC": [526, 8507],
+                        "AMOC_to_GIS": [-10.08, -1.23],
+                        "AMOC_to_WAIS": [-0.7, 1.19],
+                        "WAIS_to_AMOC": [-1538, 487],
+                        "AMOC_to_PERM": [-2.65, -0.33],
+                        "AMOC_to_Amazonas": [-1.33, 0.42]})
+    for name in connection_names:
+        columns = calibration_df[name[3:]].dropna()
+        cause, effect = name.split("_")[1], name.split("_")[3]
+        if cause in ["WAIS", "GIS"] and effect == "AMOC":
+            results = pd.DataFrame(
+                [individual_timescales(e_p.to_dict(), temp_offset=1)
+                 for _, e_p in df.iterrows()],
+                index=df.index
+            )
+            df[results.columns] = results
+            interaction_temperatures = (np.interp(pfs[name], columns["pf"], columns["interaction_fac"])
+                * df[f"limits_{effect}"] * df[f"{cause}_time"]
+                * (np.sqrt(27/4) / (np.sqrt(12) - 3))) # additional division due to normalization in Niki's model bc both states normalized. See https://claude.ai/chat/a69794f8-6079-4d04-9e9d-443725594afc
+        else:
+            interaction_temperatures = (np.interp(pfs[name], columns["pf"], columns["interaction_fac"])
+             *df[f"limits_{effect}"]*(np.sqrt(27 / 4) / (np.sqrt(12) - 3))) # additional division due to normalization in Niki's model. See https://claude.ai/chat/a69794f8-6079-4d04-9e9d-443725594afc
+        print(f"Average {name}: {np.mean(interaction_temperatures)}")
+        print(f"Quantiles {name}: {np.quantile(interaction_temperatures, [0.1, 0.9])}")
+        if name[3:] in niki.columns:
+            print(f"Niki: {niki[name[3:]].mean()}")
+
+
 
 
 # limit_filename = r"start_ensemble\limits.json"
 # with open(limit_filename, "r") as file:
 #     elements = json.load(file)
 if __name__ == "__main__":
-    main()
+    s_df = sample_parameters(500)
+    s_df.to_csv("latin_prob.txt", index=False)
+    # average_interaction_strengths()
     print("Finish")
 # np.savetxt("latin_prob.txt", array_limits, delimiter=" ")
 

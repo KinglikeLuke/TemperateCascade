@@ -25,7 +25,7 @@ from pydoe import lhs
 # private imports from sys.path
 
 #private imports for earth system
-from earth_sys.timing_no_enso import individual_timescales
+from earth_sys.timing import individual_timescales
 from earth_sys.build_earth import earth_network, earth_elements, intervene_in_network
 
 from temp_input.overshoot_trajectory import (
@@ -67,11 +67,6 @@ def forcing_function(T_0, mu_0, mu_1, T_lim, R):
     """Returns the overshoot trajectory for given parameters as a function of t
     """
     return lambda t: overshoot_trajectory(t, T_0, T_lim, R, mu_0, mu_1)
-
-
-def scale_forcing(forcing, conv_fac_gis):
-    """Scale model time to forcing time."""
-    return lambda t: forcing(t * conv_fac_gis)
 
 
 COMPONENTS = ["GIS", "AMOC", "WAIS", "Amazonas", "REEF", "AWSI", "PERM", "WAM", "NINO"] # tipping elements need to be gathered at the start
@@ -179,7 +174,7 @@ def run_model_experiment(spec: ExperimentSpec):
     temperature_inputs = prepare_temperature_inputs(mode=spec.temperature_mode)
 
     for lhc_index, sys_var in enumerate(tqdm(input_file.iterrows(), total=input_file.shape[0])):
-        conv_fac_gis, base_earth_params = prepare_earth_params(sys_var)
+        base_earth_params = prepare_earth_params(sys_var)
         state_output = {}
         timing_output = {}
         if spec.temperature_mode == "random":
@@ -191,7 +186,6 @@ def run_model_experiment(spec: ExperimentSpec):
                 temperature_input,
                 case,
                 base_earth_params,
-                conv_fac_gis,
                 state_output,
                 timing_output,
             )
@@ -215,11 +209,10 @@ def run_single_case(
     temperature_input,
     case: SimulationCase,
     base_earth_params,
-    conv_fac_gis,
     state_output,
     timing_output,
 ):
-    forcing = scale_forcing(temperature_input["forcing"], conv_fac_gis)
+    forcing = temperature_input["forcing"]
     earth_params = earth_params_for_case(base_earth_params, case)
     net, node_dict = earth_network(earth_params, forcing, case.strength, 1, 1, 1)
     initial_state = -1 * np.ones(len(net.nodes))
@@ -227,7 +220,7 @@ def run_single_case(
     if case.intervention is not None:
         net, initial_state = intervene_in_network(net, case.intervention, case.intervention_state, node_dict)
 
-    state_results, tip_times = simulate_network(net, initial_state, conv_fac_gis)
+    state_results, tip_times = simulate_network(net, initial_state)
     if np.any(np.isnan(state_results)):
         raise RuntimeError("NaN in solution")
 
@@ -270,9 +263,9 @@ def save_progress(folder, tipping_df, timing_df):
     timing_df.to_csv(f"{folder}/timing_dataframe.csv")
 
 
-def simulate_network(net, initial_state, conv_fac_gis):
+def simulate_network(net, initial_state):
     # t_end given in years; also possible to use equilibrate method
-    t_end = DURATION / conv_fac_gis  # simulation length in "real" years
+    t_end = DURATION  # simulation length in "real" years
     t_span = (0, t_end)
     t_eval = np.linspace(*t_span, N_STEPS + 1)
     # global TODO: arguments of f and jac have been swapped
@@ -281,7 +274,7 @@ def simulate_network(net, initial_state, conv_fac_gis):
     sol = solution.y.T  # solve_ivp transposes everything
     t = solution.t
     # Big Savefile - around 100 MB. Too large for a csv, a pkl will make much less hassle
-    tip_times = [t_event[0] * conv_fac_gis if len(t_event) > 0 else np.nan for t_event in solution.t_events]
+    tip_times = [t_event[0] if len(t_event) > 0 else np.nan for t_event in solution.t_events]
     # tip_nino = [y_event[-1][0] if len(y_event)>0 else np.nan for y_event in solution.y_events]
     # dont use the total tipped anyway
     total_tipped = np.zeros(sol.shape[0])#np.array([net.get_number_tipped(timeseries) for timeseries in sol])
@@ -371,11 +364,11 @@ def prepare_overshoots(mode="random"):
         T_lims = np.array([1.5, 2.0, 2.5])
         t_convs = np.array([0.0, 0.0, 0.0])
     elif mode == "random":
-        n_overshoots = 10
+        n_overshoots = 450
         lhc_distr = np.array(lhs(3, samples=n_overshoots))
         T_peaks = np.round(4 * lhc_distr[:, 0] + 2, 2)
         # T_lims = np.round(2*lhc_distr[:,1], 2)
-        T_lims = np.round(2 * lhc_distr[:, 1], 2)  # for plotting in the T_lim plane
+        T_lims = np.round(2 * lhc_distr[:, 1], 0)  # decimals=0 for plotting in the T_lim plane
         t_convs = np.round(900 * lhc_distr[:, 2] + 100, 0)
         T_0s = np.full_like(T_peaks, T_0)  # Use global T_0 for non-flat scenarios
     elif mode == "grid":
@@ -400,14 +393,12 @@ def prepare_earth_params(sys_var):
         # print("compute calibration timescale")
         # function call for absolute timing and time conversion
         earth_params = individual_timescales(earth_params_raw)
-        conv_fac_gis = 1.0
     else:
         # no time scales included
         earth_params = earth_params_raw
         earth_params["GIS_time"], earth_params["Amazonas_time"], earth_params["NINO_time"], earth_params["AMOC_time"], \
             earth_params["WAIS_time"] = 1.0, 1.0, 1.0, 1.0, 1.0
-        conv_fac_gis = 1.0
-    return conv_fac_gis, earth_params
+    return earth_params
 
 
 def prepare_folder(experiment_name):
@@ -500,4 +491,4 @@ def rename_characteristic(temperature_trajs,):
 DEBUGGING_MODE = sys.monitoring.get_tool(sys.monitoring.DEBUGGER_ID) is not None
 if __name__ == "__main__":
     #cProfile.run("model_interventions()", "new_profile.prof", sort="cumtime")
-    model_strengths("random")
+    model_strengths("random") # TODO for strength: change T_lim to 0 rounding, up parameters

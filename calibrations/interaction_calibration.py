@@ -1,5 +1,8 @@
 import copy
+import argparse
 import json
+import sys
+from pathlib import Path
 from typing import Any
 
 # global imports
@@ -7,6 +10,13 @@ import numpy as np
 from scipy.integrate import solve_ivp
 import pandas as pd
 from sympy import false
+
+ROOT_DIR = Path(__file__).resolve().parents[1]
+SCRIPT_DIR = Path(__file__).resolve().parent
+CALIBRATION_FILE = SCRIPT_DIR / "interaction_calibration.csv"
+
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
 
 from temp_input.overshoot_trajectory import fit_parameters, overshoot_trajectory
 from pydoe import lhs
@@ -17,14 +27,14 @@ from core.coupling import linear_coupling, cusp_derivative_coupling
 from core.tipping_element import t_cusp, state_intervention, derivative_intervention, tipping_element
 from core.tipping_network import tipping_network
 from earth_sys.functions_earth_system_no_enso import global_functions
-from earth_sys.timing_no_enso import individual_timescales
+from earth_sys.timing import individual_timescales
 from earth_sys.build_earth import earth_elements
 # TODO ask llm to makes this less ass
 from start_ensemble.latin_probability_distribution import update_limits
 update_limits()
 
-input_file = pd.read_csv(r"../start_ensemble/latin_prob_calibration.txt", delimiter=",")
-limit_filename = r"../start_ensemble/limits.json"
+input_file = pd.read_csv(ROOT_DIR / "start_ensemble" / "latin_prob_calibration.txt", delimiter=",")
+limit_filename = ROOT_DIR / "start_ensemble" / "limits.json"
 with open(limit_filename, "r") as file:
     LIMITS = json.load(file)
 
@@ -53,7 +63,7 @@ def intervention_effect(cause:t_cusp, effect:tipping_element, coupling_strength,
     else:
         intervention_cause = state_intervention()
     intervention_net.add_element(intervention_cause)
-    # implementation TODO: get_par() needs to be amended to make copy
+    # implementation
     if derivative:
         intervention_net.add_coupling(1, 0, cusp_derivative_coupling(strength=coupling_strength))
     else:
@@ -152,7 +162,7 @@ def calibrate_interaction(cause:str, effect:str, derivative:bool, n_interaction_
 
     temperatures = []
     T_0 = 1
-    lhc_distr = np.array(lhs(3, samples=20))
+    lhc_distr = np.array(lhs(3, samples=50))
     T_peaks = np.round(4 * lhc_distr[:, 0] + 2, 2)
     T_lims = np.round(2 * lhc_distr[:, 1], 2)
     t_convs = np.round(900 * lhc_distr[:, 2] + 100, 0)
@@ -200,31 +210,204 @@ def initialize_elements(cause: str, effect: str, temperature, earth_params) -> t
     effect_element = nodes[effect]
     return cause_element, effect_element
 
-# Generate pairs automatically from pf_ entries in limits.json
-pairs = []
-for key in LIMITS.keys():
-    if key.startswith("pf_"):
-        # Extract cause and effect from "pf_cause_to_effect"
-        parts = key[3:].split("_to_")
-        if len(parts) == 2:
-            cause, effect = parts
-            derivative = (cause in ["WAIS", "GIS"] and effect == "AMOC")
-            pairs.append([cause, effect, derivative])
 
-results = {}
-new_params = input_file.copy()
-for i, params in enumerate(input_file.iterrows()):
-    earth_params = params[1].to_dict().copy()
-    new_params.loc[i] = individual_timescales(earth_params)
-for pair in pairs:
-    print(f"Currently calibrating: {pair[0]} to {pair[1]}")
-    df, name = calibrate_interaction(*pair)
-    results[name] = df
+def interaction_pairs_from_limits():
+    pairs = []
+    for key in LIMITS.keys():
+        if key.startswith("pf_"):
+            # Extract cause and effect from "pf_cause_to_effect"
+            parts = key[3:].split("_to_")
+            if len(parts) == 2:
+                cause, effect = parts
+                derivative = (cause in ["WAIS", "GIS"] and effect == "AMOC")
+                pairs.append([cause, effect, derivative])
+    return pairs
 
-full_df = pd.concat(results, axis=1)
-full_df.columns.names = ["component", "axis"]
 
-full_df.to_csv("interaction_calibration.csv")
+def pair_name(pair):
+    return f"{pair[0]}_to_{pair[1]}"
+
+
+def parse_args(available_pairs):
+    parser = argparse.ArgumentParser(
+        description=(
+            "Calibrate interaction strengths. By default all interactions are "
+            "recalibrated. When selectors are provided, only matching "
+            "interactions are recalibrated and merged into interaction_calibration.csv."
+        )
+    )
+    parser.add_argument(
+        "selectors",
+        nargs="*",
+        help=(
+            "Interaction names such as WAIS_to_GIS, or element names such as GIS "
+            "to recalibrate every interaction involving that element."
+        ),
+    )
+    parser.add_argument(
+        "--interaction",
+        "--component",
+        "--element",
+        dest="interactions",
+        action="append",
+        default=[],
+        help=(
+            "Interaction/component to recalibrate, for example WAIS_to_GIS. "
+            "Element names are also accepted and select every touching interaction."
+        ),
+    )
+    parser.add_argument(
+        "--cause",
+        action="append",
+        default=[],
+        help="Recalibrate interactions with this cause element.",
+    )
+    parser.add_argument(
+        "--effect",
+        action="append",
+        default=[],
+        help="Recalibrate interactions with this effect element.",
+    )
+    parser.add_argument(
+        "--list-interactions",
+        action="store_true",
+        help="Print selectable interactions and exit.",
+    )
+    parser.add_argument(
+        "--n-interaction-strengths",
+        type=int,
+        default=101,
+        help="Number of interaction strengths to scan for each calibration.",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=CALIBRATION_FILE,
+        help="Calibration CSV to update.",
+    )
+    args = parser.parse_args()
+
+    if args.list_interactions:
+        for pair in available_pairs:
+            print(pair_name(pair))
+        raise SystemExit(0)
+
+    return args
+
+
+def select_pairs(available_pairs, args):
+    if not (args.selectors or args.interactions or args.cause or args.effect):
+        return available_pairs, False
+
+    selected_names = set()
+    names = {pair_name(pair): pair for pair in available_pairs}
+    elements = {element for pair in available_pairs for element in pair[:2]}
+
+    for selector in args.selectors + args.interactions:
+        if selector in names:
+            selected_names.add(selector)
+        elif selector in elements:
+            selected_names.update(
+                pair_name(pair)
+                for pair in available_pairs
+                if selector in pair[:2]
+            )
+        else:
+            raise ValueError(
+                f"Unknown interaction or element '{selector}'. "
+                "Use --list-interactions to see valid interaction names."
+            )
+
+    if args.cause:
+        causes = set(args.cause)
+        unknown = causes - elements
+        if unknown:
+            raise ValueError(f"Unknown cause element(s): {', '.join(sorted(unknown))}")
+        selected_names.update(
+            pair_name(pair)
+            for pair in available_pairs
+            if pair[0] in causes
+        )
+
+    if args.effect:
+        effects = set(args.effect)
+        unknown = effects - elements
+        if unknown:
+            raise ValueError(f"Unknown effect element(s): {', '.join(sorted(unknown))}")
+        selected_names.update(
+            pair_name(pair)
+            for pair in available_pairs
+            if pair[1] in effects
+        )
+
+    return [pair for pair in available_pairs if pair_name(pair) in selected_names], True
+
+
+def build_calibration_frame(results):
+    full_df = pd.concat(results, axis=1)
+    full_df.columns.names = ["component", "axis"]
+    return full_df
+
+
+def merge_with_existing(existing_file, new_df, all_pairs):
+    if not existing_file.exists():
+        print(f"No existing calibration file found at {existing_file}; writing selected results only.")
+        return new_df
+
+    existing_df = pd.read_csv(existing_file, header=[0, 1], index_col=0)
+    merged_df = existing_df.reindex(existing_df.index.union(new_df.index))
+
+    for component in new_df.columns.get_level_values("component").unique():
+        for axis in ["pf", "interaction_fac"]:
+            merged_df[(component, axis)] = new_df[(component, axis)]
+
+    ordered_columns = []
+    for pair in all_pairs:
+        component = pair_name(pair)
+        for axis in ["pf", "interaction_fac"]:
+            column = (component, axis)
+            if column in merged_df.columns:
+                ordered_columns.append(column)
+    ordered_columns.extend(column for column in merged_df.columns if column not in ordered_columns)
+    merged_df = merged_df.loc[:, ordered_columns]
+    merged_df.columns.names = ["component", "axis"]
+    return merged_df
+
+
+def build_timing_parameters():
+    timed_params = input_file.copy()
+    for i, params in enumerate(input_file.iterrows()):
+        earth_params = params[1].to_dict().copy()
+        timed_params.loc[i] = individual_timescales(earth_params)
+    return timed_params
+
+
+def main():
+    pairs = interaction_pairs_from_limits()
+    args = parse_args(pairs)
+    selected_pairs, merge_existing = select_pairs(pairs, args)
+    if not selected_pairs:
+        raise ValueError("No interactions selected for calibration.")
+
+    global new_params
+    new_params = build_timing_parameters()
+
+    results = {}
+    for pair in selected_pairs:
+        print(f"Currently calibrating: {pair[0]} to {pair[1]}")
+        df, name = calibrate_interaction(*pair, n_interaction_strengths=args.n_interaction_strengths)
+        results[name] = df
+
+    full_df = build_calibration_frame(results)
+    if merge_existing:
+        full_df = merge_with_existing(args.output, full_df, pairs)
+
+    full_df.to_csv(args.output)
+    print(f"Saved calibration to {args.output}")
+
+
+if __name__ == "__main__":
+    main()
 # TODO If only a single value gets accepted the calibration completely blows up
 # TODO stabilizing effects on bistable elements are far too extreme
 
