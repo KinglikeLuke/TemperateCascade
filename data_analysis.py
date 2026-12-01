@@ -192,7 +192,7 @@ def calculate_clean_ticks(vmin: float, vmax: float, target_ticks: int = 5) -> np
         return np.array([vmin])
 
     data_range = vmax - vmin
-    acceptable_intervals = [0.1, 0.2, 0.25, 0.5, 1]
+    acceptable_intervals = [0.1, 0.2, 0.25, 0.5, 1, 10, 20, 50, 100]
     preferred_interval = acceptable_intervals[0]
     for interval in acceptable_intervals:
         if interval >= data_range:
@@ -281,6 +281,7 @@ def smooth_to_grid(
     truncate: float = 3.0,           # gaussian cutoff in sigmas
     tol: float = 1e-6,               # alignment tolerance (fraction of spacing) for exact matching
     verbose: bool = True,
+    uncertainty: bool = True,
 ):
     """
     Smoothes randomly placed data points to a grid, using a kernel. Kernel "exact" makes it work for grid aligned data.
@@ -357,6 +358,7 @@ def smooth_to_grid(
     w = kern(r)
     keep = w > 0
     W = sp.csr_matrix((w[keep], (gi[keep], pj[keep])), shape=(len(G), len(P)))
+    W2 = W.multiply(W).tocsr()
 
     uncovered = int((np.asarray(W.sum(axis=0)).ravel() == 0).sum())
     if verbose and uncovered:
@@ -379,17 +381,40 @@ def smooth_to_grid(
 
         def to_mat(s):
             return (s.unstack("_pid", fill_value=0)
-                     .reindex(index=base, columns=range(len(P)), fill_value=0)
-                     .to_numpy())
+                    .reindex(index=base, columns=range(len(P)), fill_value=0)
+                    .to_numpy())
 
         res = gframe.loc[gframe.index.repeat(n_grid)].reset_index(drop=True)
         res = pd.concat([res, pd.DataFrame(np.tile(G, (n_g, 1)), columns=names)], axis=1)
+
+        se_cols, neff_cols = {}, {}
         for c in value_cols:
-            agg = tmp.groupby(gcols + ["_pid"])[c].agg(["sum", "count"])
-            num = (W @ to_mat(agg["sum"]).T).T       # (n_groups, n_grid)
-            den = (W @ to_mat(agg["count"]).T).T
+            tmp["_sq"] = tmp[c] ** 2
+            grp = tmp.groupby(gcols + ["_pid"])
+            s1 = to_mat(grp[c].sum())  # per (group, point): sum of values
+            s2 = to_mat(grp["_sq"].sum())  # sum of squares
+            cnt = to_mat(grp[c].count())  # number of rows
+
+            den = (W @ cnt.T).T  # sum of w * n
+            num = (W @ s1.T).T  # sum of w * x
+            valid = den > min_weight
             with np.errstate(invalid="ignore", divide="ignore"):
-                res[c] = np.where(den > min_weight, num / den, np.nan).ravel()
+                mean = np.where(valid, num / den, np.nan)
+            res[c] = mean.ravel()
+
+            if uncertainty:
+                den2 = (W2 @ cnt.T).T  # sum of w^2 * n
+                num2 = (W @ s2.T).T  # sum of w * x^2
+                with np.errstate(invalid="ignore", divide="ignore"):
+                    n_eff = np.where(valid, den ** 2 / den2, np.nan)
+                    var_b = np.maximum(num2 / den - mean ** 2, 0.0)  # weighted variance (biased)
+                    # unbiased: var_b * n_eff/(n_eff-1); SE^2 = var_unbiased / n_eff = var_b/(n_eff-1)
+                    se = np.where(n_eff > 1, np.sqrt(var_b / (n_eff - 1)), np.nan)
+                se_cols[f"{c}_se"] = se.ravel()
+                neff_cols[f"{c}_neff"] = n_eff.ravel()
+
+        if uncertainty:
+            res = pd.concat([res, pd.DataFrame(se_cols), pd.DataFrame(neff_cols)], axis=1)
         return res.drop(columns="_all", errors="ignore")
 
     out = smooth(df, list(group_levels))
@@ -490,15 +515,17 @@ def _with_amoc_timing_signal(
 
 
 def overshoot_plot(ax: Axes) -> None:
-    vals = {"T_lim": 1.0, "t_conv": 300, "T_peak": 4.0}
-    forcing = lambda t: overshoot_trajectory_direct(t, 1.0, **vals)
+    from overshoot_characterisation import overshoot_trajectory, fit_parameters
+    vals = {"T_lim": 1.0, "t_conv": 300, "T_max": 4.0}
+    params = fit_parameters(1, **vals)
+    forcing = lambda t: overshoot_trajectory(t, 1.0, **params)
     time = np.linspace(0, 500, 100)
     inner_color = "w"
     arrowprops = dict(arrowstyle="-", color=inner_color, shrinkA=0, shrinkB=1, lw=0.5)
 
     ax.plot(time, forcing(time), c=inner_color)
     ax.vlines(vals["t_conv"], ymin=0, ymax=forcing(vals["t_conv"]), color=inner_color, ls=":")
-    ax.hlines(vals["T_peak"], xmin=0, xmax=time[np.argmax(forcing(time))], color=inner_color, ls=":")
+    ax.hlines(vals["T_max"], xmin=0, xmax=time[np.argmax(forcing(time))], color=inner_color, ls=":")
     ax.axhline(vals["T_lim"], ls=":", c=inner_color)
     ax.set_xlim(0, 500)
     ax.set_ylim(0, 4.6)
@@ -513,8 +540,8 @@ def overshoot_plot(ax: Axes) -> None:
     )
     ax.annotate(
         r"$T_\mathrm{peak}$",
-        (time[np.argmax(forcing(time))], vals["T_peak"]),
-        (time[np.argmax(forcing(time))] + 90, vals["T_peak"] - 0.1),
+        (time[np.argmax(forcing(time))], vals["T_max"]),
+        (time[np.argmax(forcing(time))] + 90, vals["T_max"] - 0.1),
         arrowprops=arrowprops,
         fontsize="x-small",
         color=inner_color,
@@ -584,11 +611,9 @@ def extract_influences(
             no_tip_mean = no_tip.groupby(level=OVERSHOOT_PROPERTIES).mean()
 
             if influence_depth == 1:
-                tip_mean = pd.Series([tip_mean.mean()], index=pd.MultiIndex.from_arrays(x_plot.T, names=OVERSHOOT_PROPERTIES))
-                no_tip_mean = pd.Series(
-                    [no_tip_mean.mean()],
-                    index=pd.MultiIndex.from_arrays(x_plot.T, names=OVERSHOOT_PROPERTIES),
-                )
+                index = pd.MultiIndex.from_arrays(x_plot.T, names=OVERSHOOT_PROPERTIES)
+                tip_mean = pd.Series([tip_mean.mean()], index=index)
+                no_tip_mean = pd.Series([no_tip_mean.mean()], index=index)
 
             if mode == "PF":
                 effect = pd.Series(
@@ -601,8 +626,9 @@ def extract_influences(
                     index=tip_mean.index,
                 )
                 effect[(tip_mean == 0) & (no_tip_mean == 0)] = 1
-            else:
+            elif mode == "ATE" :
                 effect = tip_mean - no_tip_mean
+
 
             print(f"{mode} of {intervention} on {component}: {effect.mean():.2f}+-{effect.std():.2f}")
             impact_df = pd.DataFrame({"value": effect}, index=effect.index)
@@ -686,7 +712,7 @@ class AnalysisPlotter:
         inset_indicator.rectangle.set(edgecolor="w")
 #        overshoot_plot(overshoot_ax)
 
-    def state_plot(self, state_df: pd.DataFrame | pd.Series, show: bool = True, random_overshoot=False) -> tuple[Figure, list[Axes]]:
+    def state_plot(self, state_df: pd.DataFrame | pd.Series, show: bool = True, random_overshoot=False, time=50_000) -> tuple[Figure, list[Axes]]:
         if random_overshoot:
             axes = {"T_lim": np.arange(0, 2.1, 1),
                     "T_peak": np.arange(2, 6.1, 1/3*0.75),
@@ -699,16 +725,18 @@ class AnalysisPlotter:
             kernel = "exact"
         state_df = with_total_count(state_df)
         state_df = smooth_to_grid(state_df, axes, threshold=None,
-                                  kernel=kernel, bandwidth={"T_lim": 1, "T_peak": 1.1/0.75, "t_conv": 1.1/0.75})
+                                  kernel=kernel)#, bandwidth={"T_lim": 1, "T_peak": 1.1/0.75, "t_conv": 1.1/0.75})
         cfgs: dict[str, MatrixGrid] = {}
 
         for component in state_df.index.get_level_values("component").unique():
             comp = state_df.xs(component, level="component")
-            impact = (comp.xs(1.0, level="strength") - comp.xs(0.0, level="strength"))
-            impact = impact.iloc[:, 0].rename("value").dropna()  # drop empty cells
+            a, b = comp.xs(1.0, level="strength"), comp.xs(0.0, level="strength")
+            impact = a.iloc[:, 0] - b.iloc[:, 0]
+            impact_se = np.sqrt(a[f"{time}_se"] ** 2 + b[f"{time}_se"] ** 2)  # replace "value" with your column name
 
             impact_df = impact.to_frame()  # index = (T_lim, T_peak, t_conv)
-            cfgs[component] = prepare_impact_plot(impact_df, t_limits=[0, 1, 2])
+            impact_se_df = impact_se.to_frame()
+            cfgs[component] = prepare_impact_plot(impact/impact_se) # z-score
 
         total_titles = [f"{chr(97 + i)}) {title}" for i, title in enumerate(cfgs["total"].titles)]
         total_grid = cfgs["total"].with_titles(total_titles)
@@ -974,11 +1002,6 @@ def plot_influence_matrix(
     return AnalysisPlotter().plot_influence_matrix(influence_matrix, components, interventions, config)
 
 
-def state_plot(state_df: pd.DataFrame | pd.Series, show: bool = True, time = 50_000, random_overshoot=False) -> tuple[Figure, list[Axes]]:
-    state_series = state_df[time]
-    return AnalysisPlotter().state_plot(state_series, show=show, random_overshoot=random_overshoot)
-
-
 def intervention_matrix(
     state_df: pd.DataFrame,
     time: int = 50_000,
@@ -1064,7 +1087,7 @@ def main() -> None:
     # state_df = state_df.xs("HL", level="t_conv")
     # timing_df = timing_df.xs("HL", level="t_conv")
     # OVERSHOOT_PROPERTIES.remove("t_conv")
-    state_plot(state_df, random_overshoot=True, time=50_000)
+    AnalysisPlotter().state_plot(state_df, show=True, random_overshoot=True, time=50000)
     # intervention_matrix(state_df ,mode="ATE", amoc_timing_mode="fixed_cutoff", amoc_timing_cutoff=100000,
     #                     timing_dataframe=timing_df)
     # fig = network_effects(state_df)[0]
