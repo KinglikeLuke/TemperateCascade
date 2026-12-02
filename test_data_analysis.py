@@ -11,18 +11,16 @@ Run from the folder containing data_analysis.py:
 
 How the import problem is handled
 ---------------------------------
-data_analysis.py does work at import time (reads a Windows-only input file, switches
-on LaTeX rendering). The `da` fixture below loads the script with pandas.read_csv
-stubbed out and then turns usetex off again, so no LaTeX install, data files, or
-Windows paths are needed. Nothing is ever written outside pytest's tmp_path.
+The script has no import-time side effects, so `da` simply loads it by path. The paper
+style (rcParams) is applied per test via `apply_paper_style(usetex=False)`, i.e. the real
+style minus LaTeX, so no LaTeX install, data files, or Windows paths are needed. Nothing
+is ever written outside pytest's tmp_path.
 """
 from __future__ import annotations
 
 import importlib.util
 import sys
 from pathlib import Path
-from unittest import mock
-
 import matplotlib
 
 matplotlib.use("Agg")  # must happen before pyplot is imported anywhere
@@ -44,20 +42,44 @@ SINGLE_POINT = (1.0, 3.0, 300.0)  # (T_lim, T_peak, t_conv)
 # --------------------------------------------------------------------------- #
 @pytest.fixture(scope="session")
 def da():
-    stub = pd.DataFrame({"T_lim": [1.0], "T_peak": [3.0], "t_conv": [300.0]})
     spec = importlib.util.spec_from_file_location("data_analysis", SCRIPT)
     module = importlib.util.module_from_spec(spec)
     sys.modules["data_analysis"] = module
-    with mock.patch.object(pd, "read_csv", return_value=stub):
-        spec.loader.exec_module(module)
+    spec.loader.exec_module(module)
     return module
 
 
 @pytest.fixture(autouse=True)
 def _plot_env(da):
-    plt.rcParams["text.usetex"] = False  # script turns it on at import time
+    da.apply_paper_style(usetex=False)  # real paper style, minus the LaTeX requirement
     yield
     plt.close("all")
+
+
+def test_import_has_no_side_effects(monkeypatch):
+    """Importing must not read files or touch matplotlib's global style."""
+    def boom(*a, **k):
+        raise AssertionError("import tried to read a file")
+
+    monkeypatch.setattr(pd, "read_csv", boom)
+    plt.rcdefaults()
+    spec = importlib.util.spec_from_file_location("data_analysis_fresh", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "data_analysis_fresh", module)  # dataclasses needs this
+    spec.loader.exec_module(module)
+    assert plt.rcParams["text.usetex"] is False
+    assert plt.rcParams["font.size"] == matplotlib.rcParamsDefault["font.size"]
+
+
+def test_apply_paper_style_sets_paper_rcparams(da):
+    plt.rcdefaults()
+    da.apply_paper_style(usetex=False)
+    assert plt.rcParams["font.size"] == 8
+    assert plt.rcParams["figure.constrained_layout.use"] is True
+    assert plt.rcParams["text.usetex"] is False
+    da.apply_paper_style()
+    assert plt.rcParams["text.usetex"] is True
+    plt.rcParams["text.usetex"] = False  # don't leak into other tests
 
 
 @pytest.fixture
@@ -198,7 +220,6 @@ def _drive_amoc(component, strength):
 
 @pytest.fixture(scope="module")
 def state_plot_result(da):
-    plt.rcParams["text.usetex"] = False
     df = probabilistic_state_df(_drive_amoc)
     return da.AnalysisPlotter().state_plot(df, show=False)
 
@@ -604,7 +625,6 @@ class TestTransitionMatrix:
 
 @pytest.fixture(scope="module")
 def network_result(da, tmp_path_factory):
-    plt.rcParams["text.usetex"] = False
     out = tmp_path_factory.mktemp("net")
     cfg = da.NetworkEffectsConfig(output_dir=out, plotname="test")
     fig, sankey = da.AnalysisPlotter().network_effects(network_state_df(), config=cfg, show=False)

@@ -20,14 +20,9 @@ import scipy.sparse as sp
 
 OVERSHOOT_PROPERTIES = ["T_lim", "T_peak", "t_conv"]
 
-TEMP_INPUT_PATH = Path(r"temp_input\Tpeak_tconv_values\temp_input_values.txt")
-INFLUENCE_OUTPUT_DIR = Path(
-    r"C:\Users\lukas\Documents\PhD\Paper 1\numerical_data\analysis_results\Causal Effect"
-)
 OUTPUT_DIR = Path(r"C:\Users\lukas\Documents\PhD\Paper 1\Paper\figures")
 
-plt.rcParams.update({
-    "text.usetex": True,
+PAPER_STYLE = {
     "font.family": "serif",
     "font.serif": ["Computer Modern"],
     "font.sans-serif": ["Latin Modern"],
@@ -44,10 +39,14 @@ plt.rcParams.update({
     "figure.constrained_layout.use": True,
     "legend.frameon": False,
     "figure.dpi": 200,
-})
+}
 
-temp_df = pd.read_csv(TEMP_INPUT_PATH, dtype=float, delimiter=" ", comment="#")
-temp_idx_df = temp_df.set_index(OVERSHOOT_PROPERTIES)
+
+def apply_paper_style(usetex: bool = True) -> None:
+    """Set the matplotlib style for the paper figures. Call once from main()."""
+    plt.rcParams.update({**PAPER_STYLE, "text.usetex": usetex})
+
+
 KERNELS = {
     "gaussian":     lambda r: np.exp(-0.5 * r**2),     # bandwidth = sigma, truncated at `truncate` sigmas
     "epanechnikov": lambda r: 1 - r**2,                # compact, support r < 1
@@ -178,10 +177,6 @@ class NetworkEffectsConfig:
     plotname: str | None = None
 
 
-def set_plot_size(width_type: str, fraction: float = 1, subplots: tuple[int, int] = (1, 1)) -> tuple[float, float]:
-    return FigureSize(width_type, fraction, subplots).inches()
-
-
 def calculate_clean_ticks(vmin: float, vmax: float, target_ticks: int = 5) -> np.ndarray:
     bounds = np.asarray([vmin, vmax], dtype=float)
     if not np.all(np.isfinite(bounds)):
@@ -243,10 +238,6 @@ def hatch_nan_cells(ax: Axes, values: np.ndarray, hatch: str = "////", edgecolor
             antialiased=False,
             zorder=3,
         ))
-
-
-def prepare_impact_plot(impact_df: pd.DataFrame, t_limits: Iterable[float] | None = None) -> MatrixGrid:
-    return MatrixGrid.from_impact_frame(impact_df, t_limits)
 
 
 def extract_overshoot_grid(df: pd.DataFrame | pd.Series) -> np.ndarray:
@@ -736,7 +727,7 @@ class AnalysisPlotter:
 
             impact_df = impact.to_frame()  # index = (T_lim, T_peak, t_conv)
             impact_se_df = impact_se.to_frame()
-            cfgs[component] = prepare_impact_plot(impact/impact_se) # z-score
+            cfgs[component] = MatrixGrid.from_impact_frame(impact/impact_se)  # z-score
 
         total_titles = [f"{chr(97 + i)}) {title}" for i, title in enumerate(cfgs["total"].titles)]
         total_grid = cfgs["total"].with_titles(total_titles)
@@ -991,17 +982,6 @@ def plot_overshoot_inset(ax: Axes) -> None:
     AnalysisPlotter().plot_overshoot_inset(ax)
 
 
-def plot_influence_matrix(
-    influence_matrix: np.ndarray,
-    components: pd.Index,
-    interventions: pd.Index,
-    mode: str = "ATE",
-    plotname: str | None = None,
-) -> list[Figure]:
-    config = InfluenceMatrixPlotConfig(mode=mode, plotname=plotname, output_dir=INFLUENCE_OUTPUT_DIR if plotname else None)
-    return AnalysisPlotter().plot_influence_matrix(influence_matrix, components, interventions, config)
-
-
 def intervention_matrix(
     state_df: pd.DataFrame,
     time: int = 50_000,
@@ -1081,6 +1061,7 @@ def sankey(
 
 
 def main() -> None:
+    apply_paper_style()
     state_df = load_longform_df(FOLDER / "dataframe.csv")
     timing_df = load_longform_df(FOLDER / "timing_dataframe.csv")
     # Using external forcings, t_conv means something different and gets used up here
