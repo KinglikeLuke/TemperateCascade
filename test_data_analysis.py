@@ -550,6 +550,12 @@ class TestInterventionMatrixOutputs:
         figs = im(da, run, df, mode="ATE")
         assert len(figs) == 1
 
+    def test_properties_without_t_conv_use_the_remaining_levels(self, da, run):
+        # external-forcing use case: t_conv is dropped from the grid definition and from the data
+        df = counted_state_df(COUNTS).droplevel("t_conv")
+        fig = im(da, replace(run, properties=("T_lim", "T_peak")), df, mode="ATE")[0]
+        assert _comp_matrix(fig)[1, 0] == pytest.approx(0.5)
+
     def test_max_panels_sets_the_collapse_threshold(self, da, run):
         df = multi_point_state_df(tpeaks=(2.0, 3.0, 4.0))
         assert len(im(da, run, df, mode="ATE", max_panels=4)) == 3   # 3 points < 4 -> one each
@@ -852,10 +858,10 @@ class TestNetworkEffects:
         da.network_effects(net_df, run)
         pd.testing.assert_frame_equal(net_df, before)
 
-    def test_method_and_module_function_agree(self, da, net_df, run):
-        fig, sankey = da.AnalysisPlotter().network_effects(net_df, run)
-        assert len(fig.axes) == 6 and isinstance(sankey, go.Figure)
-        assert (run.output_dir / "transfer_matrix,HL.png").is_file()
+    def test_analysis_plotter_class_is_gone(self, da):
+        assert not hasattr(da, "AnalysisPlotter")
+        for name in ("imshow_grid", "state_plot", "plot_influence_matrix", "network_effects", "sankey"):
+            assert callable(getattr(da, name))
 
     def test_baseline_and_treated_strength_choose_the_columns(self, da, net_df, run):
         swapped = replace(run, baseline_strength=1.0, treated_strength=0.0)
@@ -911,6 +917,10 @@ class TestSettings:
     def test_resample_axes_are_not_shared_between_instances(self, da):
         a, b = da.ResampleConfig(), da.ResampleConfig()
         assert a.axes is not b.axes
+
+    def test_properties_default_and_are_immutable(self, da, tmp_path):
+        assert da.RunSettings(folder=tmp_path).properties == ("T_lim", "T_peak", "t_conv")
+        assert isinstance(da.OVERSHOOT_PROPERTIES, tuple)
 
     def test_influence_config_defaults(self, da):
         cfg = da.InfluenceMatrixConfig()

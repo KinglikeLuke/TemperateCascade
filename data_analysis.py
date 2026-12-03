@@ -18,7 +18,7 @@ from plotly import graph_objects as go
 from scipy.spatial import cKDTree
 import scipy.sparse as sp
 
-OVERSHOOT_PROPERTIES = ["T_lim", "T_peak", "t_conv"]
+OVERSHOOT_PROPERTIES = ("T_lim", "T_peak", "t_conv")   # default; set per run via RunSettings.properties
 
 PAPER_STYLE = {
     "font.family": "serif",
@@ -143,9 +143,7 @@ class GridPlotConfig:
 
 @dataclass(frozen=True)
 class InfluenceResult:
-    influences: dict[str, dict[str, pd.DataFrame]]
-    matrix: np.ndarray
-    temperatures: np.ndarray
+    matrix: np.ndarray    # (interventions, components, grid points)
 
 
 @dataclass(frozen=True)
@@ -185,6 +183,9 @@ class RunSettings:
     # strength only; network_effects shows baseline (left column) and treated (right column).
     baseline_strength: float = 0.0
     treated_strength: float = 1.0
+    # Overshoot parameters that define one grid point (used by intervention_matrix). With external
+    # forcings t_conv has another meaning: use ("T_lim", "T_peak") together with state_df.xs("HL", level="t_conv").
+    properties: tuple[str, ...] = OVERSHOOT_PROPERTIES
 
 
 def _default_resample_axes() -> dict[str, np.ndarray]:
@@ -310,8 +311,8 @@ def hatch_nan_cells(ax: Axes, values: np.ndarray, hatch: str = "////", edgecolor
         ))
 
 
-def extract_overshoot_grid(df: pd.DataFrame | pd.Series) -> np.ndarray:
-    return df.index.to_frame(index=False)[OVERSHOOT_PROPERTIES].drop_duplicates().to_numpy()
+def extract_overshoot_grid(df: pd.DataFrame | pd.Series, properties: Iterable[str] = OVERSHOOT_PROPERTIES) -> np.ndarray:
+    return df.index.to_frame(index=False)[list(properties)].drop_duplicates().to_numpy()
 
 def with_total_count(state_df, threshold=0.0, total_label="total", component_level="component"):
     """Indicator per component, plus a 'total' component = number of tipped components per sample."""
@@ -619,21 +620,21 @@ def extract_influences(
     components: pd.Index,
     mode: str = "ATE",
     max_panels: int = 5,
+    properties: Iterable[str] = OVERSHOOT_PROPERTIES,
 ) -> InfluenceResult:
+    properties = list(properties)
     mode = mode.upper()
     if mode not in {"ATE", "PF"}:
         raise ValueError(f"Unknown mode {mode}")
 
-    x_plot = extract_overshoot_grid(state_series)
+    x_plot = extract_overshoot_grid(state_series, properties)
     influence_depth = x_plot.shape[0] if x_plot.shape[0] < max_panels else 1
     if influence_depth == 1 and x_plot.shape[0] >= max_panels:
         x_plot = x_plot[[0]]
 
     influence_matrix = np.full((len(interventions), len(components), influence_depth), np.nan)
-    influences: dict[str, dict[str, pd.DataFrame]] = {}
 
     for intervention in interventions:
-        influences[intervention] = {}
         for component in components:
             if component == intervention:
                 continue
@@ -645,8 +646,8 @@ def extract_influences(
                     .drop(intervention, level="component", errors="ignore")
                     > 0
                 )
-                no_tip = manual_total.xs(-1, level="state").groupby(level=["lhc", *OVERSHOOT_PROPERTIES]).sum()
-                tip = manual_total.xs(1, level="state").groupby(level=["lhc", *OVERSHOOT_PROPERTIES]).sum()
+                no_tip = manual_total.xs(-1, level="state").groupby(level=["lhc", *properties]).sum()
+                tip = manual_total.xs(1, level="state").groupby(level=["lhc", *properties]).sum()
             else:
                 no_tip = (
                     state_series.xs((intervention, -1, component), level=["intervention", "state", "component"])
@@ -657,11 +658,11 @@ def extract_influences(
                     > 0
                 ).astype(int)
 
-            tip_mean = tip.groupby(level=OVERSHOOT_PROPERTIES).mean()
-            no_tip_mean = no_tip.groupby(level=OVERSHOOT_PROPERTIES).mean()
+            tip_mean = tip.groupby(level=properties).mean()
+            no_tip_mean = no_tip.groupby(level=properties).mean()
 
             if influence_depth == 1:
-                index = pd.MultiIndex.from_arrays(x_plot.T, names=OVERSHOOT_PROPERTIES)
+                index = pd.MultiIndex.from_arrays(x_plot.T, names=properties)
                 tip_mean = pd.Series([tip_mean.mean()], index=index)
                 no_tip_mean = pd.Series([no_tip_mean.mean()], index=index)
 
@@ -681,358 +682,350 @@ def extract_influences(
 
 
             print(f"{mode} of {intervention} on {component}: {effect.mean():.2f}+-{effect.std():.2f}")
-            impact_df = pd.DataFrame({"value": effect}, index=effect.index)
-            influences[intervention][component] = impact_df
             influence_matrix[interventions.get_loc(intervention), components.get_loc(component), :] = (
-                impact_df.to_numpy().flatten()
+                effect.to_numpy().flatten()
             )
 
-    return InfluenceResult(influences, influence_matrix, x_plot)
+    return InfluenceResult(influence_matrix)
 
 
-class AnalysisPlotter:
-    def imshow_grid(self, grid: MatrixGrid, config: GridPlotConfig) -> tuple[Figure, list[Axes]]:
-        fig, axes = plt.subplots(
-            nrows=config.nrows,
-            ncols=config.ncols,
-            figsize=config.size.inches(),
-            sharex=True,
-            sharey=True,
-        )
-        axes_list = [axes] if isinstance(axes, Axes) else list(axes.flat)
-        matrices = grid.matrices[: config.nrows * config.ncols]
-        finite_values = np.concatenate([matrix[np.isfinite(matrix)] for matrix in matrices])
-        vmin = float(np.min(finite_values))
-        vmax = float(np.max(finite_values))
-        limit = max(abs(vmin), abs(vmax), 0.05)
-        norm = colors.TwoSlopeNorm(vcenter=0, vmin=-limit-0.03, vmax=limit+0.03)
+def imshow_grid(grid: MatrixGrid, config: GridPlotConfig) -> tuple[Figure, list[Axes]]:
+    fig, axes = plt.subplots(
+        nrows=config.nrows,
+        ncols=config.ncols,
+        figsize=config.size.inches(),
+        sharex=True,
+        sharey=True,
+    )
+    axes_list = [axes] if isinstance(axes, Axes) else list(axes.flat)
+    matrices = grid.matrices[: config.nrows * config.ncols]
+    finite_values = np.concatenate([matrix[np.isfinite(matrix)] for matrix in matrices])
+    vmin = float(np.min(finite_values))
+    vmax = float(np.max(finite_values))
+    limit = max(abs(vmin), abs(vmax), 0.05)
+    norm = colors.TwoSlopeNorm(vcenter=0, vmin=-limit-0.03, vmax=limit+0.03)
 
-        image = None
-        for ax, matrix, title in zip(axes_list, matrices, grid.titles):
-            image = ax.imshow(matrix, origin="lower", aspect="auto", cmap=config.cmap, norm=norm)
-            ax.set_title(title, loc="left", fontsize="medium")
+    image = None
+    for ax, matrix, title in zip(axes_list, matrices, grid.titles):
+        image = ax.imshow(matrix, origin="lower", aspect="auto", cmap=config.cmap, norm=norm)
+        ax.set_title(title, loc="left", fontsize="medium")
 
-        if config.xlabel:
-            fig.supxlabel(config.xlabel)
-        if config.ylabel:
-            fig.supylabel(config.ylabel)
+    if config.xlabel:
+        fig.supxlabel(config.xlabel)
+    if config.ylabel:
+        fig.supylabel(config.ylabel)
 
-        if grid.x_ticks is not None:
-            for ax in axes_list:
-                ax.set_xticks(grid.x_ticks)
-                ax.set_xticklabels(grid.x_ticklabels)
+    if grid.x_ticks is not None:
+        for ax in axes_list:
+            ax.set_xticks(grid.x_ticks)
+            ax.set_xticklabels(grid.x_ticklabels)
 
-        if grid.y_ticks is not None:
-            axes_list[0].set_yticks(grid.y_ticks)
-            axes_list[0].set_yticklabels(grid.y_ticklabels)
+    if grid.y_ticks is not None:
+        axes_list[0].set_yticks(grid.y_ticks)
+        axes_list[0].set_yticklabels(grid.y_ticklabels)
 
-        if image is not None:
-            if config.cbar_axis:
-                cbar_axes = axes_list[:config.cbar_axis]
-            elif len(axes_list) > 1:
-                cbar_axes = axes_list[:len(axes_list) // 2]
-            else:
-                cbar_axes = axes_list
-            cbar = fig.colorbar(image, ax=cbar_axes)
-            ticks = calculate_clean_ticks(vmin, vmax, 3)
-            cbar.ax.set_ylim(vmin, vmax)
-            cbar.ax.set_yticks(ticks)
-            # cbar.ax.set_yticklabels([f"{tick:.2g}" for tick in ticks])
-            if config.cbar_label:
-                cbar.set_label(config.cbar_label, fontsize="small")
+    if image is not None:
+        if config.cbar_axis:
+            cbar_axes = axes_list[:config.cbar_axis]
+        elif len(axes_list) > 1:
+            cbar_axes = axes_list[:len(axes_list) // 2]
+        else:
+            cbar_axes = axes_list
+        cbar = fig.colorbar(image, ax=cbar_axes)
+        ticks = calculate_clean_ticks(vmin, vmax, 3)
+        cbar.ax.set_ylim(vmin, vmax)
+        cbar.ax.set_yticks(ticks)
+        # cbar.ax.set_yticklabels([f"{tick:.2g}" for tick in ticks])
+        if config.cbar_label:
+            cbar.set_label(config.cbar_label, fontsize="small")
 
-        return fig, axes_list
+    return fig, axes_list
 
-    def plot_overshoot_inset(self, ax: Axes) -> None:
-        overshoot_ax = ax.inset_axes((0.49, 0.15, 0.5, 0.5))
-        overshoot_ax.patch.set_alpha(0.0)
-        inset_indicator = ax.indicate_inset(
-            (1.5, 1.5, 1, 1),
-            inset_ax=overshoot_ax,
-            edgecolor="k",
-            alpha=1,
-            lw=0.5,
-            transform=ax.transData,
-        )
-        for connector in inset_indicator.connectors:
-            connector.set(color="w")
-        inset_indicator.connectors[0].set(visible=True)
-        inset_indicator.connectors[1].set(visible=True)
-        inset_indicator.connectors[3].set(visible=False)
-        inset_indicator.rectangle.set(edgecolor="w")
+def plot_overshoot_inset(ax: Axes) -> None:
+    overshoot_ax = ax.inset_axes((0.49, 0.15, 0.5, 0.5))
+    overshoot_ax.patch.set_alpha(0.0)
+    inset_indicator = ax.indicate_inset(
+        (1.5, 1.5, 1, 1),
+        inset_ax=overshoot_ax,
+        edgecolor="k",
+        alpha=1,
+        lw=0.5,
+        transform=ax.transData,
+    )
+    for connector in inset_indicator.connectors:
+        connector.set(color="w")
+    inset_indicator.connectors[0].set(visible=True)
+    inset_indicator.connectors[1].set(visible=True)
+    inset_indicator.connectors[3].set(visible=False)
+    inset_indicator.rectangle.set(edgecolor="w")
 #        overshoot_plot(overshoot_ax)
 
-    def state_plot(
-        self,
-        state_df: pd.DataFrame | pd.Series,
-        run: RunSettings,
-        cfg: StatePlotConfig | None = None,
-    ) -> tuple[Figure, list[Axes]]:
-        cfg = cfg or StatePlotConfig()
-        time = run.time
-        bandwidth = None
-        if cfg.exclude_components:
-            state_df = state_df.drop(labels=list(cfg.exclude_components), level="component", errors="ignore")
-        if cfg.resample is not None:
-            axes = {name: np.asarray(grid) for name, grid in cfg.resample.axes.items()}
-            kernel = cfg.resample.kernel
-            bandwidth = cfg.resample.bandwidth
-        else:
-            axes = {"T_lim": state_df.index.get_level_values("T_lim").unique(),
-                    "T_peak": state_df.index.get_level_values("T_peak").unique(),
-                    "t_conv": state_df.index.get_level_values("t_conv").unique()}
-            kernel = "exact"
-        state_df = with_total_count(state_df)
-        state_df = smooth_to_grid(state_df, axes, threshold=None, kernel=kernel, bandwidth=bandwidth)
-        cfgs: dict[str, MatrixGrid] = {}
+def state_plot(
+    state_df: pd.DataFrame | pd.Series,
+    run: RunSettings,
+    cfg: StatePlotConfig | None = None,
+) -> tuple[Figure, list[Axes]]:
+    cfg = cfg or StatePlotConfig()
+    time = run.time
+    bandwidth = None
+    if cfg.exclude_components:
+        state_df = state_df.drop(labels=list(cfg.exclude_components), level="component", errors="ignore")
+    if cfg.resample is not None:
+        axes = {name: np.asarray(grid) for name, grid in cfg.resample.axes.items()}
+        kernel = cfg.resample.kernel
+        bandwidth = cfg.resample.bandwidth
+    else:
+        axes = {"T_lim": state_df.index.get_level_values("T_lim").unique(),
+                "T_peak": state_df.index.get_level_values("T_peak").unique(),
+                "t_conv": state_df.index.get_level_values("t_conv").unique()}
+        kernel = "exact"
+    state_df = with_total_count(state_df)
+    state_df = smooth_to_grid(state_df, axes, threshold=None, kernel=kernel, bandwidth=bandwidth)
+    cfgs: dict[str, MatrixGrid] = {}
 
-        for component in state_df.index.get_level_values("component").unique():
-            comp = state_df.xs(component, level="component")
-            a, b = comp.xs(run.treated_strength, level="strength"), comp.xs(run.baseline_strength, level="strength")
-            impact = a.iloc[:, 0] - b.iloc[:, 0]
-            impact_se = np.sqrt(a[f"{time}_se"] ** 2 + b[f"{time}_se"] ** 2)  # replace "value" with your column name
+    for component in state_df.index.get_level_values("component").unique():
+        comp = state_df.xs(component, level="component")
+        a, b = comp.xs(run.treated_strength, level="strength"), comp.xs(run.baseline_strength, level="strength")
+        impact = a.iloc[:, 0] - b.iloc[:, 0]
+        impact_se = np.sqrt(a[f"{time}_se"] ** 2 + b[f"{time}_se"] ** 2)  # replace "value" with your column name
 
-            impact_df = impact.to_frame()  # index = (T_lim, T_peak, t_conv)
-            impact_se_df = impact_se.to_frame()
-            cfgs[component] = MatrixGrid.from_impact_frame(impact/impact_se)  # z-score
+        impact_df = impact.to_frame()  # index = (T_lim, T_peak, t_conv)
+        impact_se_df = impact_se.to_frame()
+        cfgs[component] = MatrixGrid.from_impact_frame(impact/impact_se)  # z-score
 
-        total_titles = [f"{chr(97 + i)}) {title}" for i, title in enumerate(cfgs["total"].titles)]
-        total_grid = cfgs["total"].with_titles(total_titles)
-        fig, axes = self.imshow_grid(
-            total_grid,
-            GridPlotConfig(
-                nrows=2,
-                ncols=3,
-                size=FigureSize("article"),
-                xlabel="Convergence time / a",
-                ylabel=r"Peak temperature / $^\circ C$",
-                cbar_label=r"Impact on total",
-                cmap="seismic"
-            ),
+    total_titles = [f"{chr(97 + i)}) {title}" for i, title in enumerate(cfgs["total"].titles)]
+    total_grid = cfgs["total"].with_titles(total_titles)
+    fig, axes = imshow_grid(
+        total_grid,
+        GridPlotConfig(
+            nrows=2,
+            ncols=3,
+            size=FigureSize("article"),
+            xlabel="Convergence time / a",
+            ylabel=r"Peak temperature / $^\circ C$",
+            cbar_label=r"Impact on total",
+            cmap="seismic"
+        ),
+    )
+
+    elements = list(cfg.detail_components)
+    tlim_index = cfg.tlim_index
+    state_plots = np.array([cfgs[element].matrices for element in elements])
+    finite = state_plots[np.isfinite(state_plots)]
+    vmin = float(np.min(finite))
+    vmax = float(np.max(finite))
+    limit = max(float(np.nanmax(np.abs(finite))), 0.05)
+    norm = colors.TwoSlopeNorm(vcenter=0, vmin=-limit-0.03, vmax=limit+0.03)
+
+    image = None
+    for i, (ax, component) in enumerate(zip(axes[3:], elements)):
+        image = ax.imshow(
+            cfgs[component].matrices[tlim_index],
+            origin="lower",
+            aspect="auto",
+            cmap="seismic",
+            norm=norm,
         )
+        ax.set_title(f"{chr(100 + i)}) {component}", loc="left", fontsize="medium")
+    if image is not None:
+        colorbar = fig.colorbar(image, ax=axes[3:])
+        colorbar.set_label("Impact on element", fontsize="small")
+        colorbar.ax.set_ylim(vmin, vmax)
+        ticks = calculate_clean_ticks(vmin, vmax, 3)
+        colorbar.ax.set_yticks(ticks[np.isfinite(ticks)])
 
-        elements = list(cfg.detail_components)
-        tlim_index = cfg.tlim_index
-        state_plots = np.array([cfgs[element].matrices for element in elements])
-        finite = state_plots[np.isfinite(state_plots)]
-        vmin = float(np.min(finite))
-        vmax = float(np.max(finite))
-        limit = max(float(np.nanmax(np.abs(finite))), 0.05)
-        norm = colors.TwoSlopeNorm(vcenter=0, vmin=-limit-0.03, vmax=limit+0.03)
+    #plot_overshoot_inset(axes[-1])
+    if run.show:
+        plt.show()
+    return fig, axes
 
-        image = None
-        for i, (ax, component) in enumerate(zip(axes[3:], elements)):
-            image = ax.imshow(
-                cfgs[component].matrices[tlim_index],
-                origin="lower",
-                aspect="auto",
-                cmap="seismic",
-                norm=norm,
-            )
-            ax.set_title(f"{chr(100 + i)}) {component}", loc="left", fontsize="medium")
-        if image is not None:
-            colorbar = fig.colorbar(image, ax=axes[3:])
-            colorbar.set_label("Impact on element", fontsize="small")
-            colorbar.ax.set_ylim(vmin, vmax)
-            ticks = calculate_clean_ticks(vmin, vmax, 3)
-            colorbar.ax.set_yticks(ticks[np.isfinite(ticks)])
+def plot_influence_matrix(
+    influence_matrix: np.ndarray,
+    components: pd.Index,
+    interventions: pd.Index,
+    config: InfluenceMatrixPlotConfig,
+) -> list[Figure]:
+    figures = []
+    plot_matrix = np.array(influence_matrix, dtype=float, copy=True)
+    if config.mode.upper() == "PF":
+        plot_matrix = np.log2(plot_matrix)
 
-        #self.plot_overshoot_inset(axes[-1])
-        if run.show:
-            plt.show()
-        return fig, axes
-
-    def plot_influence_matrix(
-        self,
-        influence_matrix: np.ndarray,
-        components: pd.Index,
-        interventions: pd.Index,
-        config: InfluenceMatrixPlotConfig,
-    ) -> list[Figure]:
-        figures = []
-        plot_matrix = np.array(influence_matrix, dtype=float, copy=True)
-        if config.mode.upper() == "PF":
-            plot_matrix = np.log2(plot_matrix)
-
-        for i in range(plot_matrix.shape[-1]):
-            fig, (comp_ax, comp_cmap_ax, total_ax, total_cmap_ax) = plt.subplots(
-                1,
-                4,
-                width_ratios=(plot_matrix.shape[-2] - 1, 0.7, 1, 0.7),
-                figsize=FigureSize("article").inches(),
-                layout="constrained",
-            )
-            figures.append(fig)
-
-            component_values = plot_matrix[:, :-1, i]
-            component_heatmap = self._heatmap_with_hatching(comp_ax, component_values, components[:-1], interventions)
-
-            total_values = plot_matrix[:, [-1], i]
-            total_heatmap = self._heatmap_with_hatching(total_ax, total_values, ["total"], interventions, cmap="bwr")
-            plt.setp(total_ax.get_yticklabels(), visible=False)
-
-            self._configure_influence_colorbar(fig, component_heatmap, comp_cmap_ax, component_values, config.mode, 4)
-            self._configure_influence_colorbar(fig, total_heatmap, total_cmap_ax, total_values, config.mode, 4)
-
-            if config.plotname:
-                # fig.suptitle(f"Causal effect on {config.plotname} trajectory, ", fontsize="medium")
-                if config.output_dir:
-                    config.output_dir.mkdir(parents=True, exist_ok=True)
-                    fig.savefig(config.output_dir / f"{config.mode},{config.plotname}.png")
-
-        return figures
-
-    def network_effects(
-        self,
-        state_df: pd.DataFrame,
-        run: RunSettings,
-        config: NetworkEffectsConfig | None = None,
-    ) -> tuple[Figure, go.Figure]:
-        config = config or NetworkEffectsConfig()
-        state_series = state_df[run.time].drop(labels=list(config.exclude_components), level="component",
-                                               errors="ignore")
-        tip_series = state_series > 0
-        n_rows = len(config.combinations)
-
-        # PRB single column: 3 3/8 in wide, text-sized (8 pt) labels, vector output.
-
-        fig_width, _ = FigureSize("prb").inches()
-        fig_height = 1.15 * n_rows + 0.45  # per-row height plus room for the shared legend
-
-        fig, axes = plt.subplots(
-            nrows=n_rows,
-            ncols=2,
-            sharey=True,
-            figsize=(fig_width, fig_height),
+    for i in range(plot_matrix.shape[-1]):
+        fig, (comp_ax, comp_cmap_ax, total_ax, total_cmap_ax) = plt.subplots(
+            1,
+            4,
+            width_ratios=(plot_matrix.shape[-2] - 1, 0.7, 1, 0.7),
+            figsize=FigureSize("article").inches(),
             layout="constrained",
         )
-        axes = np.atleast_2d(axes)
-        y_top = 0.0
+        figures.append(fig)
 
-        for row_index, transition in enumerate(config.combinations):
-            for col_index, strength in enumerate((run.baseline_strength, run.treated_strength)):
-                ax = axes[row_index, col_index]
-                M = transition_matrix(tip_series, transition, strength)
-                p_dest, p_prot, p_always = M[0, 1], M[1, 0], M[1, 1]
-                y_top = max(y_top, p_always + max(p_dest, p_prot))
+        component_values = plot_matrix[:, :-1, i]
+        component_heatmap = _heatmap_with_hatching(comp_ax, component_values, components[:-1], interventions)
 
-                ax.bar([0, 1], [p_always] * 2, color="0.6", width=0.7, label="Independent")
-                ax.bar(0, p_prot, bottom=p_always, color="tab:blue", width=0.7, label="Protective")
-                ax.bar(1, p_dest, bottom=p_always, color="tab:red", width=0.7, label="Destabilizing")
+        total_values = plot_matrix[:, [-1], i]
+        total_heatmap = _heatmap_with_hatching(total_ax, total_values, ["total"], interventions, cmap="bwr")
+        plt.setp(total_ax.get_yticklabels(), visible=False)
 
-                # Horizontal axis: the cause (intervened component).
-                ax.set_xlim(-0.6, 1.6)
-                ax.set_xticks([0, 1], labels=["stable", "tipped"])
-                ax.set_xlabel(transition.intervention, labelpad=1)
-                # Vertical axis: the component acted on (left column only, y is shared).
-                ax.yaxis.set_major_locator(MaxNLocator(nbins=3))
-                if col_index == 0:
-                    ax.set_ylabel(rf"$P(\mathrm{{{transition.component}}}\ \mathrm{{tips}})$")
+        _configure_influence_colorbar(fig, component_heatmap, comp_cmap_ax, component_values, config.mode, 4)
+        _configure_influence_colorbar(fig, total_heatmap, total_cmap_ax, total_values, config.mode, 4)
 
-        axes[0, 0].set_ylim(0, 1.05 * y_top)  # y is shared
-        handles, labels = axes[0, 0].get_legend_handles_labels()
-        fig.legend(handles, labels, loc="outside lower center", ncols=3, frameon=False, handlelength=1.2,
-                   columnspacing=1.2, handletextpad=0.5)
-        self._label_network_axes(axes)
-        fig.get_layout_engine().set(w_pad=0.03, h_pad=0.03, wspace=0.04, hspace=0.06)
+        if config.plotname:
+            # fig.suptitle(f"Causal effect on {config.plotname} trajectory, ", fontsize="medium")
+            if config.output_dir:
+                config.output_dir.mkdir(parents=True, exist_ok=True)
+                fig.savefig(config.output_dir / f"{config.mode},{config.plotname}.png")
 
-        sankey_strength = run.treated_strength if config.sankey_strength is None else config.sankey_strength
-        sankey_fig = self.sankey(tip_series, config.sankey_transition, sankey_strength)
-        if run.output_dir:
-            run.output_dir.mkdir(parents=True, exist_ok=True)
-            for ext in ("pdf", "png"):
-                fig.savefig(run.output_dir / f"transfer_matrix,{run.plotname}.{ext}")
-        if run.show:
-            plt.show()
-            sankey_fig.show()
-        return fig, sankey_fig
+    return figures
 
-    def sankey(self, tip_series: pd.Series, transition: NetworkTransition, strength: float) -> go.Figure:
-        matrix = transition_matrix(tip_series, transition, strength)
-        fig = go.Figure(
-            go.Sankey(
-                node=dict(
-                    pad=30,
-                    thickness=20,
-                    label=[
-                        f"{transition.component} stable when {transition.intervention} stable (Y_0=0)",
-                        f"{transition.component} tips when {transition.intervention} stable (Y_0=1)",
-                        f"{transition.component} stable when {transition.intervention} tips (Y_1=0)",
-                        f"{transition.component} tips when {transition.intervention} tips (Y_1=1)",
-                    ],
-                ),
-                link=dict(
-                    source=[0, 0, 1, 1],
-                    target=[2, 3, 2, 3],
-                    value=[matrix[0, 0], matrix[0, 1], matrix[1, 0], matrix[1, 1]],
-                ),
-            )
+def network_effects(
+    state_df: pd.DataFrame,
+    run: RunSettings,
+    config: NetworkEffectsConfig | None = None,
+) -> tuple[Figure, go.Figure]:
+    config = config or NetworkEffectsConfig()
+    state_series = state_df[run.time].drop(labels=list(config.exclude_components), level="component",
+                                           errors="ignore")
+    tip_series = state_series > 0
+    n_rows = len(config.combinations)
+
+    # PRB single column: 3 3/8 in wide, text-sized (8 pt) labels, vector output.
+
+    fig_width, _ = FigureSize("prb").inches()
+    fig_height = 1.15 * n_rows + 0.45  # per-row height plus room for the shared legend
+
+    fig, axes = plt.subplots(
+        nrows=n_rows,
+        ncols=2,
+        sharey=True,
+        figsize=(fig_width, fig_height),
+        layout="constrained",
+    )
+    axes = np.atleast_2d(axes)
+    y_top = 0.0
+
+    for row_index, transition in enumerate(config.combinations):
+        for col_index, strength in enumerate((run.baseline_strength, run.treated_strength)):
+            ax = axes[row_index, col_index]
+            M = transition_matrix(tip_series, transition, strength)
+            p_dest, p_prot, p_always = M[0, 1], M[1, 0], M[1, 1]
+            y_top = max(y_top, p_always + max(p_dest, p_prot))
+
+            ax.bar([0, 1], [p_always] * 2, color="0.6", width=0.7, label="Independent")
+            ax.bar(0, p_prot, bottom=p_always, color="tab:blue", width=0.7, label="Protective")
+            ax.bar(1, p_dest, bottom=p_always, color="tab:red", width=0.7, label="Destabilizing")
+
+            # Horizontal axis: the cause (intervened component).
+            ax.set_xlim(-0.6, 1.6)
+            ax.set_xticks([0, 1], labels=["stable", "tipped"])
+            ax.set_xlabel(transition.intervention, labelpad=1)
+            # Vertical axis: the component acted on (left column only, y is shared).
+            ax.yaxis.set_major_locator(MaxNLocator(nbins=3))
+            if col_index == 0:
+                ax.set_ylabel(rf"$P(\mathrm{{{transition.component}}}\ \mathrm{{tips}})$")
+
+    axes[0, 0].set_ylim(0, 1.05 * y_top)  # y is shared
+    handles, labels = axes[0, 0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="outside lower center", ncols=3, frameon=False, handlelength=1.2,
+               columnspacing=1.2, handletextpad=0.5)
+    _label_network_axes(axes)
+    fig.get_layout_engine().set(w_pad=0.03, h_pad=0.03, wspace=0.04, hspace=0.06)
+
+    sankey_strength = run.treated_strength if config.sankey_strength is None else config.sankey_strength
+    sankey_fig = sankey(tip_series, config.sankey_transition, sankey_strength)
+    if run.output_dir:
+        run.output_dir.mkdir(parents=True, exist_ok=True)
+        for ext in ("pdf", "png"):
+            fig.savefig(run.output_dir / f"transfer_matrix,{run.plotname}.{ext}")
+    if run.show:
+        plt.show()
+        sankey_fig.show()
+    return fig, sankey_fig
+
+def sankey(tip_series: pd.Series, transition: NetworkTransition, strength: float) -> go.Figure:
+    matrix = transition_matrix(tip_series, transition, strength)
+    fig = go.Figure(
+        go.Sankey(
+            node=dict(
+                pad=30,
+                thickness=20,
+                label=[
+                    f"{transition.component} stable when {transition.intervention} stable (Y_0=0)",
+                    f"{transition.component} tips when {transition.intervention} stable (Y_0=1)",
+                    f"{transition.component} stable when {transition.intervention} tips (Y_1=0)",
+                    f"{transition.component} tips when {transition.intervention} tips (Y_1=1)",
+                ],
+            ),
+            link=dict(
+                source=[0, 0, 1, 1],
+                target=[2, 3, 2, 3],
+                value=[matrix[0, 0], matrix[0, 1], matrix[1, 0], matrix[1, 1]],
+            ),
         )
-        fig.update_layout(title="Intervention transition structure", font_size=14)
-        return fig
+    )
+    fig.update_layout(title="Intervention transition structure", font_size=14)
+    return fig
 
-    def _heatmap_with_hatching(
-        self,
-        ax: Axes,
-        values: np.ndarray,
-        x_labels: Iterable[str],
-        y_labels: Iterable[str],
-        cmap: str = "seismic",
-    ):
-        x_labels = list(x_labels)
-        y_labels = list(y_labels)
-        finite = values[np.isfinite(values)]
-        limit = np.nanmax(np.abs(finite)) + 0.05 if finite.size else 0.05
-        colormap = matplotlib.colormaps.get_cmap(cmap).copy()
-        colormap.set_bad(color="k")
-        heatmap = ax.imshow(
-            values,
-            origin="upper",
-            aspect="equal",
-            cmap=colormap,
-            interpolation="none",
-            norm=colors.TwoSlopeNorm(vcenter=0, vmin=-limit, vmax=limit),
+def _heatmap_with_hatching(
+    ax: Axes,
+    values: np.ndarray,
+    x_labels: Iterable[str],
+    y_labels: Iterable[str],
+    cmap: str = "seismic",
+):
+    x_labels = list(x_labels)
+    y_labels = list(y_labels)
+    finite = values[np.isfinite(values)]
+    limit = np.nanmax(np.abs(finite)) + 0.05 if finite.size else 0.05
+    colormap = matplotlib.colormaps.get_cmap(cmap).copy()
+    colormap.set_bad(color="k")
+    heatmap = ax.imshow(
+        values,
+        origin="upper",
+        aspect="equal",
+        cmap=colormap,
+        interpolation="none",
+        norm=colors.TwoSlopeNorm(vcenter=0, vmin=-limit, vmax=limit),
+    )
+    hatch_nan_cells(ax, values)
+    ax.set_xticks(range(len(x_labels)), labels=x_labels, rotation=45, ha="right", rotation_mode="anchor")
+    ax.set_yticks(range(len(y_labels)), labels=y_labels)
+    return heatmap
+
+def _configure_influence_colorbar(
+    fig: Figure,
+    heatmap,
+    cax: Axes,
+    values: np.ndarray,
+    mode: str,
+    target_ticks: int,
+) -> None:
+    finite = values[np.isfinite(values)]
+    if not finite.size:
+        return
+
+    value_min = float(np.nanmin(finite))
+    value_max = float(np.nanmax(finite))
+    cbar = fig.colorbar(heatmap, cax=cax)
+    cbar.ax.set_ylim(value_min - 0.01, value_max + 0.01)
+    ticks = calculate_clean_ticks(value_min, value_max, target_ticks)
+    if mode.upper() == "PF":
+        cbar.ax.set_yticks(ticks, labels=np.round(2 ** ticks, 2))
+    else:
+        cbar.ax.set_yticks(ticks, labels=np.round(ticks, 2))
+
+def _label_network_axes(axes: np.ndarray) -> None:
+    cols = ["Pairwise effect", "Network effect"]
+    for ax, col in zip(axes[0], cols):
+        ax.annotate(
+            col,
+            xy=(0.5, 1),
+            xytext=(0, 3),
+            xycoords="axes fraction",
+            textcoords="offset points",
+            ha="center",
+            va="baseline",
         )
-        hatch_nan_cells(ax, values)
-        ax.set_xticks(range(len(x_labels)), labels=x_labels, rotation=45, ha="right", rotation_mode="anchor")
-        ax.set_yticks(range(len(y_labels)), labels=y_labels)
-        return heatmap
-
-    def _configure_influence_colorbar(
-        self,
-        fig: Figure,
-        heatmap,
-        cax: Axes,
-        values: np.ndarray,
-        mode: str,
-        target_ticks: int,
-    ) -> None:
-        finite = values[np.isfinite(values)]
-        if not finite.size:
-            return
-
-        value_min = float(np.nanmin(finite))
-        value_max = float(np.nanmax(finite))
-        cbar = fig.colorbar(heatmap, cax=cax)
-        cbar.ax.set_ylim(value_min - 0.01, value_max + 0.01)
-        ticks = calculate_clean_ticks(value_min, value_max, target_ticks)
-        if mode.upper() == "PF":
-            cbar.ax.set_yticks(ticks, labels=np.round(2 ** ticks, 2))
-        else:
-            cbar.ax.set_yticks(ticks, labels=np.round(ticks, 2))
-
-    def _label_network_axes(self, axes: np.ndarray) -> None:
-        cols = ["Pairwise effect", "Network effect"]
-        for ax, col in zip(axes[0], cols):
-            ax.annotate(
-                col,
-                xy=(0.5, 1),
-                xytext=(0, 3),
-                xycoords="axes fraction",
-                textcoords="offset points",
-                ha="center",
-                va="baseline",
-            )
 
 
 def transition_matrix(tip_series: pd.Series, transition: NetworkTransition, strength: float) -> np.ndarray:
@@ -1046,18 +1039,6 @@ def transition_matrix(tip_series: pd.Series, transition: NetworkTransition, stre
         [np.mean(~no_treatment & ~treatment), np.mean(~no_treatment & treatment)],
         [np.mean(no_treatment & ~treatment), np.mean(no_treatment & treatment)],
     ])
-
-
-def plot_overshoot_inset(ax: Axes) -> None:
-    AnalysisPlotter().plot_overshoot_inset(ax)
-
-
-def state_plot(
-    state_df: pd.DataFrame | pd.Series,
-    run: RunSettings,
-    cfg: StatePlotConfig | None = None,
-) -> tuple[Figure, list[Axes]]:
-    return AnalysisPlotter().state_plot(state_df, run, cfg)
 
 
 def intervention_matrix(
@@ -1084,9 +1065,10 @@ def intervention_matrix(
     order = {component: i for i, component in enumerate(components)}
     interventions = pd.Index(sorted(interventions, key=lambda intervention: order.get(intervention, len(order))))
 
-    result = extract_influences(state_series, interventions, components, mode=cfg.mode, max_panels=cfg.max_panels)
+    result = extract_influences(state_series, interventions, components, mode=cfg.mode, max_panels=cfg.max_panels,
+                                properties=run.properties)
 
-    figures = AnalysisPlotter().plot_influence_matrix(
+    figures = plot_influence_matrix(
         result.matrix,
         components,
         interventions,
@@ -1095,26 +1077,6 @@ def intervention_matrix(
     if run.show:
         plt.show()
     return figures
-
-
-def network_effects(
-    state_df: pd.DataFrame,
-    run: RunSettings,
-    cfg: NetworkEffectsConfig | None = None,
-) -> tuple[Figure, go.Figure]:
-    return AnalysisPlotter().network_effects(state_df, run, cfg)
-
-
-def sankey(
-    tip_series: pd.Series,
-    transition: NetworkTransition = NetworkTransition("WAIS", "AMOC"),
-    strength: float = 1.0,
-    show: bool = True,
-) -> go.Figure:
-    fig = AnalysisPlotter().sankey(tip_series, transition, strength)
-    if show:
-        fig.show()
-    return fig
 
 
 ANALYSES = ("state_plot", "intervention_matrix", "network_effects")
@@ -1169,7 +1131,7 @@ def main() -> None:
     state_df = load_longform_df(run.folder / "dataframe.csv")
     # Using external forcings, t_conv means something different and gets used up here
     # state_df = state_df.xs("HL", level="t_conv")
-    # OVERSHOOT_PROPERTIES.remove("t_conv")
+    # (and in RunSettings above: properties=("T_lim", "T_peak"))
     if amoc_timing_mode is not None:
         timing_df = load_longform_df(run.folder / "timing_dataframe.csv")
         # timing_df = timing_df.xs("HL", level="t_conv")
