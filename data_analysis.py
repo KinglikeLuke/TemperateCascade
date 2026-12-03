@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Iterable
 
@@ -19,8 +19,6 @@ from scipy.spatial import cKDTree
 import scipy.sparse as sp
 
 OVERSHOOT_PROPERTIES = ["T_lim", "T_peak", "t_conv"]
-
-OUTPUT_DIR = Path(r"C:\Users\lukas\Documents\PhD\Paper 1\Paper\figures")
 
 PAPER_STYLE = {
     "font.family": "serif",
@@ -165,16 +163,88 @@ class NetworkTransition:
 
 @dataclass(frozen=True)
 class NetworkEffectsConfig:
-    time: int = 50_000
     combinations: tuple[NetworkTransition, ...] = (
         NetworkTransition("GIS", "AMOC"),
         NetworkTransition("WAIS", "AMOC"),
         NetworkTransition("AMOC", "WAIS"),
     )
     sankey_transition: NetworkTransition = NetworkTransition("WAIS", "AMOC")
-    sankey_strength: float = 1.0
-    output_dir: Path | None = None
-    plotname: str | None = None
+    sankey_strength: float | None = None          # None -> RunSettings.treated_strength
+    exclude_components: tuple[str, ...] = ("NINO",)
+
+
+@dataclass(frozen=True)
+class RunSettings:
+    """Everything that is chosen once per run and shared by all analyses (set in main())."""
+    folder: Path                                  # where dataframe.csv / timing_dataframe.csv live
+    output_dir: Path | None = None                # None -> nothing is saved
+    plotname: str | None = "HL"                   # suffix of saved file names
+    time: int = 50_000                            # which time column of the data to analyse
+    show: bool = True
+    # Strength levels. state_plot plots (treated - baseline); intervention_matrix uses the baseline
+    # strength only; network_effects shows baseline (left column) and treated (right column).
+    baseline_strength: float = 0.0
+    treated_strength: float = 1.0
+
+
+def _default_resample_axes() -> dict[str, np.ndarray]:
+    return {"T_lim": np.arange(0, 2.1, 1),
+            "T_peak": np.arange(2, 6.1, 1 / 3 * 0.75),
+            "t_conv": np.arange(100, 1001, 50 * 0.75)}
+
+
+@dataclass(frozen=True, eq=False)
+class ResampleConfig:
+    """Kernel-smooth randomly sampled overshoot parameters onto a regular grid."""
+    axes: dict[str, np.ndarray] = field(default_factory=_default_resample_axes)
+    kernel: str = "epanechnikov"
+    bandwidth: dict[str, float] | None = None     # None -> one grid spacing per axis
+
+
+@dataclass(frozen=True, eq=False)
+class StatePlotConfig:
+    resample: ResampleConfig | None = None        # None -> data already lies on a grid ("exact")
+    detail_components: tuple[str, ...] = ("AMOC", "Amazonas", "GIS")   # lower row, exactly three
+    tlim_index: int = 2                           # which T_lim panel the lower row shows
+    exclude_components: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if len(self.detail_components) != 3:
+            raise ValueError("detail_components must name exactly three components (2x3 layout).")
+
+
+@dataclass(frozen=True, eq=False)
+class AmocTiming:
+    """
+    Take AMOC's tipped/stable signal from tipping times instead of the final state.
+
+    ``fixed_cutoff``: AMOC counts as tipped when its tipping time is at or before ``cutoff``.
+    ``causal_completion``: AMOC counts as tipped when it tips at or before the corresponding
+    tipping time of the intervened component (only for ``causal_interventions``).
+    """
+    timing_dataframe: pd.DataFrame | pd.Series | str | Path
+    mode: str
+    cutoff: float | None = None
+    causal_interventions: tuple[str, ...] = ("GIS", "WAIS")
+
+    def __post_init__(self) -> None:
+        if self.timing_dataframe is None:
+            raise ValueError("timing_dataframe is required for AMOC timing.")
+        mode = self.mode.lower()
+        if mode not in {"fixed_cutoff", "causal_completion"}:
+            raise ValueError("AmocTiming.mode must be 'fixed_cutoff' or 'causal_completion'.")
+        if mode == "fixed_cutoff" and self.cutoff is None:
+            raise ValueError("AmocTiming.cutoff is required when mode='fixed_cutoff'.")
+        object.__setattr__(self, "mode", mode)
+        object.__setattr__(self, "causal_interventions", tuple(self.causal_interventions))
+
+
+@dataclass(frozen=True, eq=False)
+class InfluenceMatrixConfig:
+    mode: str = "PF"                              # "PF" (probability factor, plotted as log2) or "ATE"
+    exclude_components: tuple[str, ...] = ("REEF",)   # dropped as component AND as intervention
+    amoc_timing: AmocTiming | None = None
+    max_panels: int = 5                           # fewer grid points -> one figure each, else averaged
 
 
 def calculate_clean_ticks(vmin: float, vmax: float, target_ticks: int = 5) -> np.ndarray:
@@ -465,26 +535,14 @@ def _reference_timing_index(index: pd.MultiIndex, reference_component: pd.Series
     return pd.MultiIndex.from_frame(frame[index.names])
 
 
-def _with_amoc_timing_signal(
-    state_series: pd.Series,
-    timing_dataframe: pd.DataFrame | pd.Series | str | Path,
-    strength: float,
-    amoc_timing_mode: str,
-    amoc_timing_cutoff: float | None,
-    amoc_causal_interventions: Iterable[str] = ("GIS", "WAIS"),
-) -> pd.Series:
-    mode = amoc_timing_mode.lower()
-    if mode not in {"fixed_cutoff", "causal_completion"}:
-        raise ValueError("amoc_timing_mode must be 'fixed_cutoff' or 'causal_completion'.")
-    if mode == "fixed_cutoff" and amoc_timing_cutoff is None:
-        raise ValueError("amoc_timing_cutoff is required when amoc_timing_mode='fixed_cutoff'.")
-
-    timing_series = _timing_series_for_state(timing_dataframe, state_series, strength)
+def _with_amoc_timing_signal(state_series: pd.Series, timing: AmocTiming, strength: float) -> pd.Series:
+    mode = timing.mode  # already validated and lower-cased by AmocTiming
+    timing_series = _timing_series_for_state(timing.timing_dataframe, state_series, strength)
     state_frame = state_series.index.to_frame(index=False)
     target_mask = state_frame["component"].eq("AMOC")
     target_mask &= state_frame["state"].eq(1)
     if mode == "causal_completion":
-        target_mask &= state_frame["intervention"].isin(amoc_causal_interventions)
+        target_mask &= state_frame["intervention"].isin(timing.causal_interventions)
 
     target_index = state_series.index[target_mask.to_numpy()]
     if target_index.empty:
@@ -492,7 +550,7 @@ def _with_amoc_timing_signal(
 
     amoc_times = timing_series.reindex(target_index)
     if mode == "fixed_cutoff":
-        tipped = amoc_times.le(float(amoc_timing_cutoff)).fillna(False)
+        tipped = amoc_times.le(float(timing.cutoff)).fillna(False)
     else:
         reference_components = target_index.to_frame(index=False)["intervention"]
         reference_index = _reference_timing_index(target_index, reference_components)
@@ -560,14 +618,15 @@ def extract_influences(
     interventions: pd.Index,
     components: pd.Index,
     mode: str = "ATE",
+    max_panels: int = 5,
 ) -> InfluenceResult:
     mode = mode.upper()
     if mode not in {"ATE", "PF"}:
         raise ValueError(f"Unknown mode {mode}")
 
     x_plot = extract_overshoot_grid(state_series)
-    influence_depth = x_plot.shape[0] if x_plot.shape[0] < 5 else 1
-    if influence_depth == 1 and x_plot.shape[0] >= 5:
+    influence_depth = x_plot.shape[0] if x_plot.shape[0] < max_panels else 1
+    if influence_depth == 1 and x_plot.shape[0] >= max_panels:
         x_plot = x_plot[[0]]
 
     influence_matrix = np.full((len(interventions), len(components), influence_depth), np.nan)
@@ -703,25 +762,33 @@ class AnalysisPlotter:
         inset_indicator.rectangle.set(edgecolor="w")
 #        overshoot_plot(overshoot_ax)
 
-    def state_plot(self, state_df: pd.DataFrame | pd.Series, show: bool = True, random_overshoot=False, time=50_000) -> tuple[Figure, list[Axes]]:
-        if random_overshoot:
-            axes = {"T_lim": np.arange(0, 2.1, 1),
-                    "T_peak": np.arange(2, 6.1, 1/3*0.75),
-                    "t_conv": np.arange(100, 1001, 50*0.75)}
-            kernel = "epanechnikov"
+    def state_plot(
+        self,
+        state_df: pd.DataFrame | pd.Series,
+        run: RunSettings,
+        cfg: StatePlotConfig | None = None,
+    ) -> tuple[Figure, list[Axes]]:
+        cfg = cfg or StatePlotConfig()
+        time = run.time
+        bandwidth = None
+        if cfg.exclude_components:
+            state_df = state_df.drop(labels=list(cfg.exclude_components), level="component", errors="ignore")
+        if cfg.resample is not None:
+            axes = {name: np.asarray(grid) for name, grid in cfg.resample.axes.items()}
+            kernel = cfg.resample.kernel
+            bandwidth = cfg.resample.bandwidth
         else:
             axes = {"T_lim": state_df.index.get_level_values("T_lim").unique(),
                     "T_peak": state_df.index.get_level_values("T_peak").unique(),
                     "t_conv": state_df.index.get_level_values("t_conv").unique()}
             kernel = "exact"
         state_df = with_total_count(state_df)
-        state_df = smooth_to_grid(state_df, axes, threshold=None,
-                                  kernel=kernel)#, bandwidth={"T_lim": 1, "T_peak": 1.1/0.75, "t_conv": 1.1/0.75})
+        state_df = smooth_to_grid(state_df, axes, threshold=None, kernel=kernel, bandwidth=bandwidth)
         cfgs: dict[str, MatrixGrid] = {}
 
         for component in state_df.index.get_level_values("component").unique():
             comp = state_df.xs(component, level="component")
-            a, b = comp.xs(1.0, level="strength"), comp.xs(0.0, level="strength")
+            a, b = comp.xs(run.treated_strength, level="strength"), comp.xs(run.baseline_strength, level="strength")
             impact = a.iloc[:, 0] - b.iloc[:, 0]
             impact_se = np.sqrt(a[f"{time}_se"] ** 2 + b[f"{time}_se"] ** 2)  # replace "value" with your column name
 
@@ -744,8 +811,8 @@ class AnalysisPlotter:
             ),
         )
 
-        elements = ["AMOC", "Amazonas", "GIS"]
-        tlim_index = 2
+        elements = list(cfg.detail_components)
+        tlim_index = cfg.tlim_index
         state_plots = np.array([cfgs[element].matrices for element in elements])
         finite = state_plots[np.isfinite(state_plots)]
         vmin = float(np.min(finite))
@@ -771,7 +838,7 @@ class AnalysisPlotter:
             colorbar.ax.set_yticks(ticks[np.isfinite(ticks)])
 
         #self.plot_overshoot_inset(axes[-1])
-        if show:
+        if run.show:
             plt.show()
         return fig, axes
 
@@ -818,10 +885,12 @@ class AnalysisPlotter:
     def network_effects(
         self,
         state_df: pd.DataFrame,
-        config: NetworkEffectsConfig = NetworkEffectsConfig(),
-        show: bool = True,
+        run: RunSettings,
+        config: NetworkEffectsConfig | None = None,
     ) -> tuple[Figure, go.Figure]:
-        state_series = state_df[config.time].drop(labels="NINO", level="component", errors="ignore")
+        config = config or NetworkEffectsConfig()
+        state_series = state_df[run.time].drop(labels=list(config.exclude_components), level="component",
+                                               errors="ignore")
         tip_series = state_series > 0
         n_rows = len(config.combinations)
 
@@ -841,8 +910,8 @@ class AnalysisPlotter:
         y_top = 0.0
 
         for row_index, transition in enumerate(config.combinations):
-            for strength in [0.0, 1.0]:
-                ax = axes[row_index, int(strength)]
+            for col_index, strength in enumerate((run.baseline_strength, run.treated_strength)):
+                ax = axes[row_index, col_index]
                 M = transition_matrix(tip_series, transition, strength)
                 p_dest, p_prot, p_always = M[0, 1], M[1, 0], M[1, 1]
                 y_top = max(y_top, p_always + max(p_dest, p_prot))
@@ -857,7 +926,7 @@ class AnalysisPlotter:
                 ax.set_xlabel(transition.intervention, labelpad=1)
                 # Vertical axis: the component acted on (left column only, y is shared).
                 ax.yaxis.set_major_locator(MaxNLocator(nbins=3))
-                if strength == 0.0:
+                if col_index == 0:
                     ax.set_ylabel(rf"$P(\mathrm{{{transition.component}}}\ \mathrm{{tips}})$")
 
         axes[0, 0].set_ylim(0, 1.05 * y_top)  # y is shared
@@ -867,12 +936,13 @@ class AnalysisPlotter:
         self._label_network_axes(axes)
         fig.get_layout_engine().set(w_pad=0.03, h_pad=0.03, wspace=0.04, hspace=0.06)
 
-        sankey_fig = self.sankey(tip_series, config.sankey_transition, config.sankey_strength)
-        if config.output_dir:
-            config.output_dir.mkdir(parents=True, exist_ok=True)
+        sankey_strength = run.treated_strength if config.sankey_strength is None else config.sankey_strength
+        sankey_fig = self.sankey(tip_series, config.sankey_transition, sankey_strength)
+        if run.output_dir:
+            run.output_dir.mkdir(parents=True, exist_ok=True)
             for ext in ("pdf", "png"):
-                fig.savefig(config.output_dir / f"transfer_matrix,{config.plotname}.{ext}")
-        if show:
+                fig.savefig(run.output_dir / f"transfer_matrix,{run.plotname}.{ext}")
+        if run.show:
             plt.show()
             sankey_fig.show()
         return fig, sankey_fig
@@ -982,44 +1052,31 @@ def plot_overshoot_inset(ax: Axes) -> None:
     AnalysisPlotter().plot_overshoot_inset(ax)
 
 
+def state_plot(
+    state_df: pd.DataFrame | pd.Series,
+    run: RunSettings,
+    cfg: StatePlotConfig | None = None,
+) -> tuple[Figure, list[Axes]]:
+    return AnalysisPlotter().state_plot(state_df, run, cfg)
+
+
 def intervention_matrix(
     state_df: pd.DataFrame,
-    time: int = 50_000,
-    mode: str = "PF",
-    show: bool = True,
-    timing_dataframe: pd.DataFrame | pd.Series | str | Path | None = None,
-    amoc_timing_mode: str | None = None,
-    amoc_timing_cutoff: float | None = None,
-    amoc_causal_interventions: Iterable[str] = ("GIS", "WAIS"),
+    run: RunSettings,
+    cfg: InfluenceMatrixConfig | None = None,
 ) -> list[Figure]:
-    """
-    Plot the intervention matrix.
-
-    If ``amoc_timing_mode`` is set, AMOC's tipped/stable signal is taken from
-    ``timing_dataframe`` instead of the final state. In ``fixed_cutoff`` mode,
-    AMOC counts as tipped when its tipping time is at or before
-    ``amoc_timing_cutoff``. In ``causal_completion`` mode, AMOC counts as tipped
-    when it tips at or before the corresponding causal GIS/WAIS tipping time.
-    """
-    if amoc_timing_mode is not None and timing_dataframe is None:
-        raise ValueError("timing_dataframe is required when amoc_timing_mode is set.")
-
-    strength = 0.0
+    """Plot the intervention matrix (see InfluenceMatrixConfig and AmocTiming for the options)."""
+    cfg = cfg or InfluenceMatrixConfig()
+    strength = run.baseline_strength
+    excluded = list(cfg.exclude_components)
     state_df = (
         state_df
-        .drop(labels="REEF", level="component", errors="ignore")
-        .drop(labels="REEF", level="intervention", errors="ignore")
+        .drop(labels=excluded, level="component", errors="ignore")
+        .drop(labels=excluded, level="intervention", errors="ignore")
     )
-    state_series = state_df[time].xs(strength, level="strength")
-    if amoc_timing_mode is not None:
-        state_series = _with_amoc_timing_signal(
-            state_series,
-            timing_dataframe,
-            strength,
-            amoc_timing_mode,
-            amoc_timing_cutoff,
-            amoc_causal_interventions,
-        )
+    state_series = state_df[run.time].xs(strength, level="strength")
+    if cfg.amoc_timing is not None:
+        state_series = _with_amoc_timing_signal(state_series, cfg.amoc_timing, strength)
     components = state_series.index.get_level_values("component").unique()
     if "total" in components:
         components = components.drop("total").append(pd.Index(["total"]))
@@ -1027,25 +1084,25 @@ def intervention_matrix(
     order = {component: i for i, component in enumerate(components)}
     interventions = pd.Index(sorted(interventions, key=lambda intervention: order.get(intervention, len(order))))
 
-    result = extract_influences(state_series, interventions, components, mode=mode)
+    result = extract_influences(state_series, interventions, components, mode=cfg.mode, max_panels=cfg.max_panels)
 
     figures = AnalysisPlotter().plot_influence_matrix(
         result.matrix,
         components,
         interventions,
-        InfluenceMatrixPlotConfig(mode=mode, output_dir=OUTPUT_DIR, plotname="HL"),
+        InfluenceMatrixPlotConfig(mode=cfg.mode, output_dir=run.output_dir, plotname=run.plotname),
     )
-    if show:
+    if run.show:
         plt.show()
     return figures
 
 
 def network_effects(
     state_df: pd.DataFrame,
-    config: NetworkEffectsConfig = NetworkEffectsConfig(output_dir=OUTPUT_DIR, plotname="HL"),
-    show: bool = True,
+    run: RunSettings,
+    cfg: NetworkEffectsConfig | None = None,
 ) -> tuple[Figure, go.Figure]:
-    return AnalysisPlotter().network_effects(state_df, config=config, show=show)
+    return AnalysisPlotter().network_effects(state_df, run, cfg)
 
 
 def sankey(
@@ -1060,23 +1117,67 @@ def sankey(
     return fig
 
 
+ANALYSES = ("state_plot", "intervention_matrix", "network_effects")
+
+
+def run_analyses(
+    state_df: pd.DataFrame,
+    run: RunSettings,
+    analyses: Iterable[str],
+    state_plot_cfg: StatePlotConfig | None = None,
+    influence_cfg: InfluenceMatrixConfig | None = None,
+    network_cfg: NetworkEffectsConfig | None = None,
+) -> dict[str, object]:
+    """Run the selected analyses in the order given; returns {name: result}."""
+    analyses = tuple(analyses)
+    unknown = [name for name in analyses if name not in ANALYSES]
+    if unknown:
+        raise ValueError(f"Unknown analyses {unknown}; choose from {list(ANALYSES)}.")
+    results: dict[str, object] = {}
+    for name in analyses:
+        if name == "state_plot":
+            results[name] = state_plot(state_df, run, state_plot_cfg)
+        elif name == "intervention_matrix":
+            results[name] = intervention_matrix(state_df, run, influence_cfg)
+        else:
+            results[name] = network_effects(state_df, run, network_cfg)
+    return results
+
+
 def main() -> None:
     apply_paper_style()
-    state_df = load_longform_df(FOLDER / "dataframe.csv")
-    timing_df = load_longform_df(FOLDER / "timing_dataframe.csv")
+
+    # ------------------------------------------------------------------ settings
+    # Everything you may want to change for a run lives in this block.
+    run = RunSettings(
+        folder=Path(r"C:\Users\lukas\Documents\PhD\Paper 1\numerical_data\results\strengths\2026-11-26_1"),
+        output_dir=Path(r"C:\Users\lukas\Documents\PhD\Paper 1\Paper\figures"),
+        plotname="HL",
+        time=50_000,
+        show=True,
+    )
+    analyses = ("state_plot",)          # any of: "state_plot", "intervention_matrix", "network_effects"
+
+    state_plot_cfg = StatePlotConfig(resample=ResampleConfig())     # resample=None: data is on a grid
+    influence_cfg = InfluenceMatrixConfig(mode="ATE")
+    network_cfg = NetworkEffectsConfig()
+
+    amoc_timing_mode = None             # None, "fixed_cutoff" or "causal_completion" (intervention_matrix)
+    amoc_timing_cutoff = 100_000        # only used by "fixed_cutoff"
+    # --------------------------------------------------------------------------
+
+    state_df = load_longform_df(run.folder / "dataframe.csv")
     # Using external forcings, t_conv means something different and gets used up here
     # state_df = state_df.xs("HL", level="t_conv")
-    # timing_df = timing_df.xs("HL", level="t_conv")
     # OVERSHOOT_PROPERTIES.remove("t_conv")
-    AnalysisPlotter().state_plot(state_df, show=True, random_overshoot=True, time=50000)
-    # intervention_matrix(state_df ,mode="ATE", amoc_timing_mode="fixed_cutoff", amoc_timing_cutoff=100000,
-    #                     timing_dataframe=timing_df)
-    # fig = network_effects(state_df)[0]
-    # fig.savefig(OUTPUT_DIR / "network_effects.pdf")
+    if amoc_timing_mode is not None:
+        timing_df = load_longform_df(run.folder / "timing_dataframe.csv")
+        # timing_df = timing_df.xs("HL", level="t_conv")
+        influence_cfg = replace(influence_cfg, amoc_timing=AmocTiming(timing_df, amoc_timing_mode, amoc_timing_cutoff))
+
+    run_analyses(state_df, run, analyses, state_plot_cfg, influence_cfg, network_cfg)
+
 
 if __name__ == "__main__":
-    FOLDER = Path(
-        r"C:\Users\lukas\Documents\PhD\Paper 1\numerical_data\results\strengths\2026-11-26_1"
-    )
     main()
     # additional AMOC tipping by GIS occurs in 0.33 cases after 500a but in 0.57 at simulation end

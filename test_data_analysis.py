@@ -18,8 +18,10 @@ is ever written outside pytest's tmp_path.
 """
 from __future__ import annotations
 
+import dataclasses
 import importlib.util
 import sys
+from dataclasses import replace
 from pathlib import Path
 import matplotlib
 
@@ -80,6 +82,12 @@ def test_apply_paper_style_sets_paper_rcparams(da):
     da.apply_paper_style()
     assert plt.rcParams["text.usetex"] is True
     plt.rcParams["text.usetex"] = False  # don't leak into other tests
+
+
+@pytest.fixture
+def run(da, tmp_path):
+    """Run settings that save into tmp_path and never open windows."""
+    return da.RunSettings(folder=tmp_path, output_dir=tmp_path, plotname="HL", show=False)
 
 
 @pytest.fixture
@@ -201,11 +209,10 @@ def _total_matrix(fig):
     return np.ma.filled(fig.axes[2].images[0].get_array().astype(float), np.nan)
 
 
-@pytest.fixture
-def im_out(da, tmp_path, monkeypatch):
-    """Redirect the hardcoded OUTPUT_DIR so tests never touch the real figure folder."""
-    monkeypatch.setattr(da, "OUTPUT_DIR", tmp_path)
-    return tmp_path
+def im(da, run, df, *, mode="PF", timing=None, **cfg_kwargs):
+    """intervention_matrix with the config built from keyword arguments."""
+    cfg = da.InfluenceMatrixConfig(mode=mode, amoc_timing=timing, **cfg_kwargs)
+    return da.intervention_matrix(df, run, cfg)
 
 
 # =========================================================================== #
@@ -221,7 +228,7 @@ def _drive_amoc(component, strength):
 @pytest.fixture(scope="module")
 def state_plot_result(da):
     df = probabilistic_state_df(_drive_amoc)
-    return da.AnalysisPlotter().state_plot(df, show=False)
+    return da.state_plot(df, da.RunSettings(folder=Path("."), show=False))
 
 
 class TestStatePlot:
@@ -279,11 +286,11 @@ class TestStatePlot:
         # 6 image axes + 2 colorbars
         assert len(fig.axes) == 8
 
-    def test_show_flag_controls_plt_show(self, da, no_show):
+    def test_show_flag_controls_plt_show(self, da, run, no_show):
         df = probabilistic_state_df(_drive_amoc, n_lhc=5)
-        da.AnalysisPlotter().state_plot(df, show=False)
+        da.state_plot(df, run)
         assert no_show == []
-        da.AnalysisPlotter().state_plot(df, show=True)
+        da.state_plot(df, replace(run, show=True))
         assert no_show == [1]
 
     @pytest.fixture
@@ -301,40 +308,115 @@ class TestStatePlot:
         monkeypatch.setattr(da, "calculate_clean_ticks", spy)
         return calls
 
-    def test_random_overshoot_resamples_onto_fixed_grid(self, da, tick_spy):
+    def test_random_overshoot_resamples_onto_fixed_grid(self, da, run, tick_spy):
         df = random_overshoot_state_df(_drive_amoc)
-        fig, axes = da.AnalysisPlotter().state_plot(df, show=False, random_overshoot=True)
+        cfg = da.StatePlotConfig(resample=da.ResampleConfig())
+        fig, axes = da.state_plot(df, run, cfg)
         # T_peak: arange(2, 6.1, 0.25) -> 17 rows; t_conv: arange(100, 1001, 37.5) -> 25 cols
         assert all(ax.images[0].get_array().shape == (17, 25) for ax in axes)
         amoc = np.ma.filled(axes[3].images[0].get_array().astype(float), np.nan)
         assert np.nanmean(amoc) > 1
         assert np.isfinite(amoc).mean() > 0.5   # cells outside the kernel support are NaN
 
-    def test_quirk_random_overshoot_z_scores_can_explode(self, da, tick_spy):
+    def test_quirk_random_overshoot_z_scores_can_explode(self, da, run, tick_spy):
         # QUIRK: near-empty cells at the edge of the kernel support get a standard error ~ 0,
         # so z = impact / se is astronomically large (1e6..1e8). calculate_clean_ticks then builds
         # a tick array with that many entries and the real function runs out of memory.
         # Fix idea: mask cells with n_eff < some minimum, or cap the number of ticks.
         df = random_overshoot_state_df(_drive_amoc)
-        da.AnalysisPlotter().state_plot(df, show=False, random_overshoot=True)
+        da.state_plot(df, run, da.StatePlotConfig(resample=da.ResampleConfig()))
         widest = max(vmax - vmin for vmin, vmax in tick_spy)
         assert widest > 1e4
 
-    def test_custom_time_column(self, da):
+    def test_custom_time_column(self, da, run):
         df = probabilistic_state_df(_drive_amoc, n_lhc=8).rename(columns={TIME: 1234})
-        fig, axes = da.AnalysisPlotter().state_plot(df, show=False, time=1234)
+        fig, axes = da.state_plot(df, replace(run, time=1234))
         assert len(axes) == 6
 
-    def test_missing_required_component_raises(self, da):
+    def test_missing_required_component_raises(self, da, run):
         df = probabilistic_state_df(_drive_amoc, comps=("AMOC", "GIS", "WAIS"), n_lhc=5)
         with pytest.raises(KeyError):
-            da.AnalysisPlotter().state_plot(df, show=False)  # needs "Amazonas"
+            da.state_plot(df, run)  # needs "Amazonas"
 
-    def test_fewer_than_three_tlims_raises(self, da):
+    def test_fewer_than_three_tlims_raises(self, da, run):
         # QUIRK: tlim_index = 2 is hardcoded for the lower row
         df = probabilistic_state_df(_drive_amoc, tlims=(0.0, 1.0), n_lhc=5)
         with pytest.raises(IndexError):
-            da.AnalysisPlotter().state_plot(df, show=False)
+            da.state_plot(df, run)
+
+
+class TestStatePlotConfigOptions:
+    def test_baseline_and_treated_strength_define_the_sign_of_the_impact(self, da, run):
+        df = probabilistic_state_df(_drive_amoc, n_lhc=15)
+        swapped = replace(run, baseline_strength=1.0, treated_strength=0.0)
+        _, axes = da.state_plot(df, swapped)
+        amoc = np.ma.filled(axes[3].images[0].get_array().astype(float), np.nan)
+        assert np.nanmean(amoc) < -3
+
+    def test_detail_components_choose_the_lower_row(self, da, run):
+        df = probabilistic_state_df(_drive_amoc, n_lhc=5)
+        cfg = da.StatePlotConfig(detail_components=("WAIS", "GIS", "AMOC"))
+        _, axes = da.state_plot(df, run, cfg)
+        assert [ax.get_title(loc="left") for ax in axes[3:]] == ["d) WAIS", "e) GIS", "f) AMOC"]
+
+    def test_tlim_index_selects_the_lower_row_panel(self, da, run):
+        df = probabilistic_state_df(_drive_amoc, n_lhc=5)
+        _, axes = da.state_plot(df, run, da.StatePlotConfig(tlim_index=0))
+        assert axes[3].images[0].get_array().shape == (4, 5)
+
+    def test_exclude_components_are_removed_before_the_total(self, da, run):
+        df = probabilistic_state_df(_drive_amoc, n_lhc=20)
+        _, with_all = da.state_plot(df, run)
+        _, without = da.state_plot(df, run, da.StatePlotConfig(exclude_components=("WAIS",)))
+        total = lambda axes: np.ma.filled(axes[0].images[0].get_array().astype(float), np.nan)
+        assert not np.array_equal(total(with_all), total(without), equal_nan=True)
+
+    def test_custom_resample_axes_define_the_output_grid(self, da, run, tick_spy):
+        df = random_overshoot_state_df(_drive_amoc, n_points=1500)
+        axes_cfg = {"T_lim": np.arange(0, 2.1, 1), "T_peak": np.arange(2, 6.1, 0.5),
+                    "t_conv": np.arange(100, 1001, 100)}
+        cfg = da.StatePlotConfig(resample=da.ResampleConfig(axes=axes_cfg))
+        _, axes = da.state_plot(df, run, cfg)
+        assert axes[0].images[0].get_array().shape == (9, 10)
+
+    @pytest.fixture
+    def tick_spy(self, da, monkeypatch):
+        monkeypatch.setattr(da, "calculate_clean_ticks", lambda vmin, vmax, n=5: np.array([vmin, vmax]))
+
+    def test_resample_kernel_bandwidth_and_grid_reach_the_smoother(self, da, run, monkeypatch):
+        seen = {}
+
+        def spy(df, axes, **kwargs):
+            seen["axes"], seen["kwargs"] = axes, kwargs
+            raise RuntimeError("stop after capturing the call")
+
+        monkeypatch.setattr(da, "smooth_to_grid", spy)
+        grid = {"T_lim": np.arange(0, 2.1, 1), "T_peak": np.arange(2, 6.1, 0.5), "t_conv": np.arange(100, 1001, 100)}
+        bandwidth = {"T_lim": 1, "T_peak": 1.5, "t_conv": 2.0}
+        cfg = da.StatePlotConfig(resample=da.ResampleConfig(axes=grid, kernel="gaussian", bandwidth=bandwidth))
+        with pytest.raises(RuntimeError, match="stop after"):
+            da.state_plot(random_overshoot_state_df(_drive_amoc, n_points=50), run, cfg)
+        assert seen["kwargs"]["kernel"] == "gaussian"
+        assert seen["kwargs"]["bandwidth"] == bandwidth
+        assert list(seen["axes"]) == ["T_lim", "T_peak", "t_conv"]
+        np.testing.assert_array_equal(seen["axes"]["T_peak"], grid["T_peak"])
+
+    def test_exact_mode_uses_the_data_own_grid(self, da, run, monkeypatch):
+        seen = {}
+
+        def spy(df, axes, **kwargs):
+            seen["axes"], seen["kwargs"] = axes, kwargs
+            raise RuntimeError("stop")
+
+        monkeypatch.setattr(da, "smooth_to_grid", spy)
+        with pytest.raises(RuntimeError):
+            da.state_plot(probabilistic_state_df(_drive_amoc, n_lhc=2), run)
+        assert seen["kwargs"]["kernel"] == "exact" and seen["kwargs"]["bandwidth"] is None
+        assert list(seen["axes"]["T_peak"]) == [2.0, 3.0, 4.0, 5.0]
+
+    def test_detail_components_must_be_exactly_three(self, da):
+        with pytest.raises(ValueError, match="exactly three"):
+            da.StatePlotConfig(detail_components=("AMOC", "GIS"))
 
 
 # =========================================================================== #
@@ -345,20 +427,20 @@ class TestInterventionMatrixValues:
     def state_df(self):
         return counted_state_df(COUNTS)
 
-    def test_returns_one_figure_with_four_axes_for_single_grid_point(self, da, state_df, im_out):
-        figs = da.intervention_matrix(state_df, mode="ATE", show=False)
+    def test_returns_one_figure_with_four_axes_for_single_grid_point(self, da, state_df, run):
+        figs = im(da, run, state_df, mode="ATE")
         assert isinstance(figs, list) and len(figs) == 1
         assert len(figs[0].axes) == 4  # components, its cbar, total, its cbar
 
-    def test_axis_labels_order_and_total_split_off(self, da, state_df, im_out):
-        fig = da.intervention_matrix(state_df, mode="ATE", show=False)[0]
+    def test_axis_labels_order_and_total_split_off(self, da, state_df, run):
+        fig = im(da, run, state_df, mode="ATE")[0]
         comp_ax, _, total_ax, _ = fig.axes
         assert [t.get_text() for t in comp_ax.get_xticklabels()] == COMPONENTS
         assert [t.get_text() for t in comp_ax.get_yticklabels()] == INTERVENTIONS
         assert [t.get_text() for t in total_ax.get_xticklabels()] == ["total"]
 
-    def test_ate_values(self, da, state_df, im_out):
-        fig = da.intervention_matrix(state_df, mode="ATE", show=False)[0]
+    def test_ate_values(self, da, state_df, run):
+        fig = im(da, run, state_df, mode="ATE")[0]
         m = _comp_matrix(fig)                       # rows: AMOC, GIS, WAIS  cols: AMOC, GIS, WAIS
         assert m[1, 0] == pytest.approx(0.5)        # GIS  -> AMOC
         assert m[2, 0] == pytest.approx(0.0)        # WAIS -> AMOC
@@ -366,93 +448,141 @@ class TestInterventionMatrixValues:
         assert m[0, 1] == pytest.approx(0.0)        # AMOC -> GIS
         assert m[2, 1] == pytest.approx(0.0)        # WAIS -> GIS
 
-    def test_diagonal_is_nan(self, da, state_df, im_out):
-        fig = da.intervention_matrix(state_df, mode="ATE", show=False)[0]
+    def test_diagonal_is_nan(self, da, state_df, run):
+        fig = im(da, run, state_df, mode="ATE")[0]
         assert np.isnan(np.diag(_comp_matrix(fig))).all()
 
-    def test_total_effect_counts_other_components_excluding_intervention(self, da, state_df, im_out):
-        fig = da.intervention_matrix(state_df, mode="ATE", show=False)[0]
+    def test_total_effect_counts_other_components_excluding_intervention(self, da, state_df, run):
+        fig = im(da, run, state_df, mode="ATE")[0]
         total = _total_matrix(fig)[:, 0]            # AMOC, GIS, WAIS
         # AMOC: GIS(0)+WAIS(0->1) = +1.0 ; GIS: AMOC 0.2->0.7 = +0.5 ; WAIS: AMOC 0.5->0.5 = 0
         assert total == pytest.approx([1.0, 0.5, 0.0])
 
-    def test_pf_values_are_plotted_as_log2(self, da, state_df, im_out):
-        fig = da.intervention_matrix(state_df, mode="PF", show=False)[0]
+    def test_pf_values_are_plotted_as_log2(self, da, state_df, run):
+        fig = im(da, run, state_df, mode="PF")[0]
         m = _comp_matrix(fig)
         assert m[1, 0] == pytest.approx(np.log2(0.7 / 0.2))   # GIS -> AMOC, ratio 3.5
         assert m[2, 0] == pytest.approx(0.0)                  # ratio 1
         assert m[0, 1] == pytest.approx(0.0)                  # 0/0 is defined as ratio 1
         assert np.isnan(m[0, 2])                              # x/0 -> NaN
 
-    def test_pf_is_the_default_mode(self, da, state_df, im_out):
-        default = _comp_matrix(da.intervention_matrix(state_df, show=False)[0])
-        pf = _comp_matrix(da.intervention_matrix(state_df, mode="PF", show=False)[0])
+    def test_pf_is_the_default_mode(self, da, state_df, run):
+        default = _comp_matrix(im(da, run, state_df)[0])
+        pf = _comp_matrix(im(da, run, state_df, mode="PF")[0])
         np.testing.assert_array_equal(default, pf)
 
-    def test_unknown_mode_raises(self, da, state_df, im_out):
+    def test_unknown_mode_raises(self, da, state_df, run):
         with pytest.raises(ValueError, match="Unknown mode"):
-            da.intervention_matrix(state_df, mode="XYZ", show=False)
+            im(da, run, state_df, mode="XYZ")
 
-    def test_mode_is_case_insensitive(self, da, state_df, im_out):
+    def test_mode_is_case_insensitive(self, da, state_df, run):
         # extract_influences upper-cases the mode, plot_influence_matrix does too -> "ate" works
-        fig = da.intervention_matrix(state_df, mode="ate", show=False)[0]
+        fig = im(da, run, state_df, mode="ate")[0]
         assert _comp_matrix(fig)[1, 0] == pytest.approx(0.5)
 
-    def test_uses_strength_zero_only(self, da, im_out):
-        # strength 1.0 rows say GIS->AMOC is 0 -> 0, strength 0.0 rows say 0.2 -> 0.7
+    @pytest.fixture
+    def two_strengths(self):
+        # strength 0.0 rows say GIS->AMOC goes 0.2 -> 0.7, strength 1.0 rows say 0 -> 0
         s0 = counted_state_df(COUNTS, strengths=(0.0,))
         s1 = counted_state_df({}, strengths=(1.0,))
-        both = pd.concat([s0, s1])
-        fig = da.intervention_matrix(both, mode="ATE", show=False)[0]
+        return pd.concat([s0, s1])
+
+    def test_uses_baseline_strength_only(self, da, run, two_strengths):
+        fig = im(da, run, two_strengths, mode="ATE")[0]
         assert _comp_matrix(fig)[1, 0] == pytest.approx(0.5)
 
-    def test_reef_is_dropped_as_component_and_intervention(self, da, im_out):
+    def test_baseline_strength_is_configurable(self, da, run, two_strengths):
+        fig = im(da, replace(run, baseline_strength=1.0), two_strengths, mode="ATE")[0]
+        assert _comp_matrix(fig)[1, 0] == pytest.approx(0.0)
+
+    def test_exclude_components_can_be_changed(self, da, run):
         base = counted_state_df(COUNTS, comps=("AMOC", "GIS", "WAIS", "REEF", "total"))
-        fig = da.intervention_matrix(base, mode="ATE", show=False)[0]
+        fig = im(da, run, base, mode="ATE", exclude_components=())[0]
+        assert "REEF" in [t.get_text() for t in fig.axes[0].get_xticklabels()]
+        fig = im(da, run, base, mode="ATE", exclude_components=("REEF", "GIS"))[0]
+        labels = [t.get_text() for t in fig.axes[0].get_xticklabels()]
+        assert "GIS" not in labels and "REEF" not in labels
+
+    def test_reef_is_dropped_as_component_and_intervention(self, da, run):
+        base = counted_state_df(COUNTS, comps=("AMOC", "GIS", "WAIS", "REEF", "total"))
+        fig = im(da, run, base, mode="ATE")[0]
         comp_ax = fig.axes[0]
         assert "REEF" not in [t.get_text() for t in comp_ax.get_xticklabels()]
         assert "REEF" not in [t.get_text() for t in comp_ax.get_yticklabels()]
 
-    def test_show_flag_controls_plt_show(self, da, state_df, im_out, no_show):
-        da.intervention_matrix(state_df, mode="ATE", show=False)
+    def test_show_flag_controls_plt_show(self, da, state_df, run, no_show):
+        im(da, run, state_df, mode="ATE")
         assert no_show == []
-        da.intervention_matrix(state_df, mode="ATE", show=True)
+        im(da, replace(run, show=True), state_df, mode="ATE")
         assert no_show == [1]
 
-    def test_missing_time_column_raises(self, da, state_df, im_out):
+    def test_missing_time_column_raises(self, da, state_df, run):
         with pytest.raises(KeyError):
-            da.intervention_matrix(state_df, time=999, show=False)
+            im(da, replace(run, time=999), state_df)
 
 
 class TestInterventionMatrixOutputs:
-    def test_png_is_saved_as_mode_comma_HL(self, da, im_out):
-        da.intervention_matrix(counted_state_df(COUNTS), mode="ATE", show=False)
-        assert [p.name for p in im_out.iterdir()] == ["ATE,HL.png"]
-        da.intervention_matrix(counted_state_df(COUNTS), mode="PF", show=False)
-        assert sorted(p.name for p in im_out.iterdir()) == ["ATE,HL.png", "PF,HL.png"]
+    def test_png_is_saved_as_mode_comma_HL(self, da, run):
+        im(da, run, counted_state_df(COUNTS), mode="ATE")
+        assert [p.name for p in run.output_dir.iterdir()] == ["ATE,HL.png"]
+        im(da, run, counted_state_df(COUNTS), mode="PF")
+        assert sorted(p.name for p in run.output_dir.iterdir()) == ["ATE,HL.png", "PF,HL.png"]
 
-    def test_output_dir_is_created_if_missing(self, da, tmp_path, monkeypatch):
+    def test_output_dir_is_created_if_missing(self, da, run, tmp_path):
         target = tmp_path / "does" / "not" / "exist"
-        monkeypatch.setattr(da, "OUTPUT_DIR", target)
-        da.intervention_matrix(counted_state_df(COUNTS), mode="ATE", show=False)
+        im(da, replace(run, output_dir=target), counted_state_df(COUNTS), mode="ATE")
         assert (target / "ATE,HL.png").is_file()
 
-    def test_few_grid_points_give_one_figure_per_point(self, da, im_out):
+    def test_few_grid_points_give_one_figure_per_point(self, da, run):
         df = multi_point_state_df(tpeaks=(2.0, 3.0, 4.0))
-        figs = da.intervention_matrix(df, mode="ATE", show=False)
+        figs = im(da, run, df, mode="ATE")
         assert len(figs) == 3
 
-    def test_quirk_all_figures_share_one_filename(self, da, im_out):
+    def test_quirk_all_figures_share_one_filename(self, da, run):
         # QUIRK: with 3 figures only ONE png exists, because every figure is saved to the same
         # path and the last one wins. Decide in the refactor whether that is intended.
         df = multi_point_state_df(tpeaks=(2.0, 3.0, 4.0))
-        da.intervention_matrix(df, mode="ATE", show=False)
-        assert len(list(im_out.glob("*.png"))) == 1
+        im(da, run, df, mode="ATE")
+        assert len(list(run.output_dir.glob("*.png"))) == 1
 
-    def test_five_or_more_grid_points_collapse_to_one_averaged_figure(self, da, im_out):
+    def test_five_or_more_grid_points_collapse_to_one_averaged_figure(self, da, run):
         df = multi_point_state_df(tpeaks=(2.0, 3.0, 4.0, 5.0, 6.0, 7.0))
-        figs = da.intervention_matrix(df, mode="ATE", show=False)
+        figs = im(da, run, df, mode="ATE")
         assert len(figs) == 1
+
+    def test_max_panels_sets_the_collapse_threshold(self, da, run):
+        df = multi_point_state_df(tpeaks=(2.0, 3.0, 4.0))
+        assert len(im(da, run, df, mode="ATE", max_panels=4)) == 3   # 3 points < 4 -> one each
+        assert len(im(da, run, df, mode="ATE", max_panels=3)) == 1   # 3 points >= 3 -> averaged
+
+    def test_no_output_dir_or_no_plotname_saves_nothing(self, da, run, tmp_path):
+        im(da, replace(run, output_dir=None), counted_state_df(COUNTS), mode="ATE")
+        im(da, replace(run, plotname=None), counted_state_df(COUNTS), mode="ATE")
+        assert list(tmp_path.iterdir()) == []
+
+
+class TestAmocTimingConfig:
+    """Validation now happens when the AmocTiming object is built."""
+
+    def test_requires_timing_dataframe(self, da):
+        with pytest.raises(ValueError, match="timing_dataframe is required"):
+            da.AmocTiming(None, "fixed_cutoff", 10)
+
+    def test_unknown_mode_raises(self, da):
+        with pytest.raises(ValueError, match="fixed_cutoff"):
+            da.AmocTiming(pd.Series([1.0]), "nonsense")
+
+    def test_fixed_cutoff_requires_cutoff(self, da):
+        with pytest.raises(ValueError, match="cutoff is required"):
+            da.AmocTiming(pd.Series([1.0]), "fixed_cutoff")
+
+    def test_causal_completion_needs_no_cutoff(self, da):
+        assert da.AmocTiming(pd.Series([1.0]), "causal_completion").cutoff is None
+
+    def test_mode_is_lower_cased_and_interventions_become_a_tuple(self, da):
+        timing = da.AmocTiming(pd.Series([1.0]), "FIXED_Cutoff", 5, causal_interventions=["GIS"])
+        assert timing.mode == "fixed_cutoff"
+        assert timing.causal_interventions == ("GIS",)
 
 
 class TestInterventionMatrixTiming:
@@ -466,91 +596,67 @@ class TestInterventionMatrixTiming:
     def timing_for(state_df, default=1000.0) -> pd.Series:
         return pd.Series(default, index=state_df[TIME].index, name="values")
 
-    def test_timing_mode_requires_timing_dataframe(self, da, state_df, im_out):
-        with pytest.raises(ValueError, match="timing_dataframe is required"):
-            da.intervention_matrix(state_df, show=False, amoc_timing_mode="fixed_cutoff",
-                                   amoc_timing_cutoff=10)
-
-    def test_unknown_timing_mode_raises(self, da, state_df, im_out):
-        with pytest.raises(ValueError, match="fixed_cutoff"):
-            da.intervention_matrix(state_df, show=False, amoc_timing_mode="nonsense",
-                                   timing_dataframe=self.timing_for(state_df))
-
-    def test_fixed_cutoff_requires_cutoff(self, da, state_df, im_out):
-        with pytest.raises(ValueError, match="amoc_timing_cutoff is required"):
-            da.intervention_matrix(state_df, show=False, amoc_timing_mode="fixed_cutoff",
-                                   timing_dataframe=self.timing_for(state_df))
-
-    def test_fixed_cutoff_before_tipping_time_marks_amoc_stable(self, da, state_df, im_out):
+    def test_fixed_cutoff_before_tipping_time_marks_amoc_stable(self, da, run, state_df):
         # AMOC tips at t=100 but cutoff is 50 -> all treated AMOC rows count as NOT tipped.
-        timing = self.timing_for(state_df, default=100.0)
-        fig = da.intervention_matrix(state_df, mode="ATE", show=False, timing_dataframe=timing,
-                                     amoc_timing_mode="fixed_cutoff", amoc_timing_cutoff=50)[0]
-        m = _comp_matrix(fig)
+        timing = da.AmocTiming(self.timing_for(state_df, default=100.0), "fixed_cutoff", 50)
+        m = _comp_matrix(im(da, run, state_df, mode="ATE", timing=timing)[0])
         assert m[1, 0] == pytest.approx(0.0 - 0.2)   # GIS  -> AMOC: tip 0, no-tip stays 0.2
         assert m[2, 0] == pytest.approx(0.0 - 0.5)   # WAIS -> AMOC
 
-    def test_fixed_cutoff_after_tipping_time_marks_amoc_tipped(self, da, state_df, im_out):
-        timing = self.timing_for(state_df, default=100.0)
-        fig = da.intervention_matrix(state_df, mode="ATE", show=False, timing_dataframe=timing,
-                                     amoc_timing_mode="fixed_cutoff", amoc_timing_cutoff=200)[0]
-        m = _comp_matrix(fig)
+    def test_fixed_cutoff_after_tipping_time_marks_amoc_tipped(self, da, run, state_df):
+        timing = da.AmocTiming(self.timing_for(state_df, default=100.0), "fixed_cutoff", 200)
+        m = _comp_matrix(im(da, run, state_df, mode="ATE", timing=timing)[0])
         assert m[1, 0] == pytest.approx(1.0 - 0.2)
         assert m[2, 0] == pytest.approx(1.0 - 0.5)
 
-    def test_fixed_cutoff_leaves_other_components_untouched(self, da, state_df, im_out):
-        timing = self.timing_for(state_df, default=100.0)
-        fig = da.intervention_matrix(state_df, mode="ATE", show=False, timing_dataframe=timing,
-                                     amoc_timing_mode="fixed_cutoff", amoc_timing_cutoff=50)[0]
-        assert _comp_matrix(fig)[0, 2] == pytest.approx(1.0)   # AMOC -> WAIS unchanged
+    def test_fixed_cutoff_leaves_other_components_untouched(self, da, run, state_df):
+        timing = da.AmocTiming(self.timing_for(state_df, default=100.0), "fixed_cutoff", 50)
+        m = _comp_matrix(im(da, run, state_df, mode="ATE", timing=timing)[0])
+        assert m[0, 2] == pytest.approx(1.0)         # AMOC -> WAIS unchanged
 
-    def test_causal_completion_compares_against_intervention_tipping_time(self, da, state_df, im_out):
-        timing = self.timing_for(state_df)
-        idx = timing.index.to_frame(index=False)
-        timing[((idx["component"] == "AMOC") & (idx["state"] == 1)).to_numpy()] = 100.0
-        timing[(idx["component"] == "GIS").to_numpy()] = 200.0    # GIS tips AFTER AMOC
-        timing[(idx["component"] == "WAIS").to_numpy()] = 50.0    # WAIS tips BEFORE AMOC
-        fig = da.intervention_matrix(state_df, mode="ATE", show=False, timing_dataframe=timing,
-                                     amoc_timing_mode="causal_completion")[0]
-        m = _comp_matrix(fig)
+    def test_causal_completion_compares_against_intervention_tipping_time(self, da, run, state_df):
+        times = self.timing_for(state_df)
+        idx = times.index.to_frame(index=False)
+        times[((idx["component"] == "AMOC") & (idx["state"] == 1)).to_numpy()] = 100.0
+        times[(idx["component"] == "GIS").to_numpy()] = 200.0    # GIS tips AFTER AMOC
+        times[(idx["component"] == "WAIS").to_numpy()] = 50.0    # WAIS tips BEFORE AMOC
+        timing = da.AmocTiming(times, "causal_completion")
+        m = _comp_matrix(im(da, run, state_df, mode="ATE", timing=timing)[0])
         assert m[1, 0] == pytest.approx(1.0 - 0.2)   # GIS:  AMOC (100) <= GIS (200) -> tipped
         assert m[2, 0] == pytest.approx(0.0 - 0.5)   # WAIS: AMOC (100) >  WAIS (50) -> stable
         assert m[0, 2] == pytest.approx(1.0)         # AMOC as intervention: unchanged
 
-    def test_causal_completion_ignores_interventions_not_in_list(self, da, state_df, im_out):
-        timing = self.timing_for(state_df, default=1000.0)   # AMOC never beats anything strictly
-        fig = da.intervention_matrix(state_df, mode="ATE", show=False, timing_dataframe=timing,
-                                     amoc_timing_mode="causal_completion",
-                                     amoc_causal_interventions=("GIS",))[0]
-        m = _comp_matrix(fig)
+    def test_causal_completion_ignores_interventions_not_in_list(self, da, run, state_df):
+        timing = da.AmocTiming(self.timing_for(state_df, default=1000.0), "causal_completion",
+                               causal_interventions=("GIS",))
+        m = _comp_matrix(im(da, run, state_df, mode="ATE", timing=timing)[0])
         assert m[1, 0] == pytest.approx(1.0 - 0.2)   # GIS: equal times count as tipped (<=)
         assert m[2, 0] == pytest.approx(0.0)         # WAIS not in list -> original 0.5 -> 0.5
 
-    def test_timing_accepts_dataframe_with_values_column(self, da, state_df, im_out):
-        timing = self.timing_for(state_df, default=100.0).to_frame("values")
-        fig = da.intervention_matrix(state_df, mode="ATE", show=False, timing_dataframe=timing,
-                                     amoc_timing_mode="fixed_cutoff", amoc_timing_cutoff=200)[0]
-        assert _comp_matrix(fig)[1, 0] == pytest.approx(1.0 - 0.2)
+    def test_timing_accepts_dataframe_with_values_column(self, da, run, state_df):
+        frame = self.timing_for(state_df, default=100.0).to_frame("values")
+        timing = da.AmocTiming(frame, "fixed_cutoff", 200)
+        m = _comp_matrix(im(da, run, state_df, mode="ATE", timing=timing)[0])
+        assert m[1, 0] == pytest.approx(1.0 - 0.2)
 
-    def test_timing_dataframe_with_strength_level_is_sliced_to_strength_zero(self, da, state_df, im_out):
-        # state_df[TIME] still carries `strength`; the timing series is xs'd to strength 0.0
-        timing = self.timing_for(state_df, default=100.0)
-        assert "strength" in timing.index.names
-        da.intervention_matrix(state_df, show=False, timing_dataframe=timing,
-                               amoc_timing_mode="fixed_cutoff", amoc_timing_cutoff=200)
+    def test_timing_dataframe_with_strength_level_is_sliced_to_baseline_strength(self, da, run, state_df):
+        # state_df[TIME] still carries `strength`; the timing series is xs'd to the baseline strength
+        series = self.timing_for(state_df, default=100.0)
+        assert "strength" in series.index.names
+        timing = da.AmocTiming(series, "fixed_cutoff", 200)
+        im(da, run, state_df, timing=timing)
 
-    def test_timing_missing_index_levels_raises(self, da, state_df, im_out):
-        timing = self.timing_for(state_df).droplevel("lhc")
-        timing = timing[~timing.index.duplicated()]
+    def test_timing_missing_index_levels_raises(self, da, run, state_df):
+        series = self.timing_for(state_df).droplevel("lhc")
+        series = series[~series.index.duplicated()]
+        timing = da.AmocTiming(series, "fixed_cutoff", 200)
         with pytest.raises(ValueError, match="missing index levels"):
-            da.intervention_matrix(state_df, show=False, timing_dataframe=timing,
-                                   amoc_timing_mode="fixed_cutoff", amoc_timing_cutoff=200)
+            im(da, run, state_df, timing=timing)
 
-    def test_input_dataframe_is_not_mutated(self, da, state_df, im_out):
+    def test_input_dataframe_is_not_mutated(self, da, run, state_df):
         before = state_df.copy()
-        timing = self.timing_for(state_df, default=100.0)
-        da.intervention_matrix(state_df, show=False, timing_dataframe=timing,
-                               amoc_timing_mode="fixed_cutoff", amoc_timing_cutoff=50)
+        timing = da.AmocTiming(self.timing_for(state_df, default=100.0), "fixed_cutoff", 50)
+        im(da, run, state_df, timing=timing)
         pd.testing.assert_frame_equal(state_df, before)
 
 
@@ -603,11 +709,6 @@ def net_df():
     return network_state_df()
 
 
-@pytest.fixture
-def cfg(da, tmp_path):
-    return da.NetworkEffectsConfig(output_dir=tmp_path / "out", plotname="test")
-
-
 class TestTransitionMatrix:
     def test_matches_hand_built_cells(self, da, net_df):
         tip = net_df[TIME] > 0
@@ -626,8 +727,8 @@ class TestTransitionMatrix:
 @pytest.fixture(scope="module")
 def network_result(da, tmp_path_factory):
     out = tmp_path_factory.mktemp("net")
-    cfg = da.NetworkEffectsConfig(output_dir=out, plotname="test")
-    fig, sankey = da.AnalysisPlotter().network_effects(network_state_df(), config=cfg, show=False)
+    run = da.RunSettings(folder=out, output_dir=out, plotname="test", show=False)
+    fig, sankey = da.network_effects(network_state_df(), run)
     return fig, sankey, out
 
 
@@ -707,61 +808,159 @@ class TestNetworkEffects:
         assert sorted(p.name for p in out.iterdir()) == [
             "transfer_matrix,test.pdf", "transfer_matrix,test.png"]
 
-    def test_custom_sankey_transition_and_strength(self, da, net_df, cfg):
+    def test_custom_sankey_transition_and_strength(self, da, net_df, run):
         cfg = da.NetworkEffectsConfig(
             sankey_transition=da.NetworkTransition("GIS", "AMOC"), sankey_strength=0.0)
-        _, sankey = da.AnalysisPlotter().network_effects(net_df, config=cfg, show=False)
+        _, sankey = da.network_effects(net_df, run, cfg)
         M = EXPECTED[("GIS", "AMOC")]
         assert list(sankey.data[0].link.value) == pytest.approx([M[0, 0], M[0, 1], M[1, 0], M[1, 1]])
 
-    def test_single_combination_gives_single_row(self, da, net_df):
+    def test_single_combination_gives_single_row(self, da, net_df, run):
         cfg = da.NetworkEffectsConfig(combinations=(da.NetworkTransition("GIS", "AMOC"),))
-        fig, _ = da.AnalysisPlotter().network_effects(net_df, config=cfg, show=False)
+        fig, _ = da.network_effects(net_df, run, cfg)
         assert len(fig.axes) == 2
 
-    def test_no_output_dir_writes_nothing(self, da, net_df, tmp_path, monkeypatch):
+    def test_no_output_dir_writes_nothing(self, da, net_df, run, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)
-        da.AnalysisPlotter().network_effects(net_df, config=da.NetworkEffectsConfig(), show=False)
+        da.network_effects(net_df, replace(run, output_dir=None))
         assert list(tmp_path.iterdir()) == []
 
-    def test_quirk_plotname_none_ends_up_in_filename(self, da, net_df, tmp_path):
-        # QUIRK: plotname defaults to None, which is formatted into the file name
-        cfg = da.NetworkEffectsConfig(output_dir=tmp_path)
-        da.AnalysisPlotter().network_effects(net_df, config=cfg, show=False)
+    def test_quirk_plotname_none_ends_up_in_filename(self, da, net_df, run, tmp_path):
+        # QUIRK: plotname=None is formatted into the file name
+        da.network_effects(net_df, replace(run, plotname=None))
         assert (tmp_path / "transfer_matrix,None.pdf").is_file()
 
-    def test_output_dir_is_created(self, da, net_df, tmp_path):
-        cfg = da.NetworkEffectsConfig(output_dir=tmp_path / "a" / "b", plotname="x")
-        da.AnalysisPlotter().network_effects(net_df, config=cfg, show=False)
+    def test_output_dir_is_created(self, da, net_df, run, tmp_path):
+        da.network_effects(net_df, replace(run, output_dir=tmp_path / "a" / "b", plotname="x"))
         assert (tmp_path / "a" / "b" / "transfer_matrix,x.png").is_file()
 
-    def test_show_flag_shows_both_figures(self, da, net_df, monkeypatch, no_show):
+    def test_show_flag_shows_both_figures(self, da, net_df, run, monkeypatch, no_show):
         sankey_calls = []
         monkeypatch.setattr(go.Figure, "show", lambda self, *a, **k: sankey_calls.append(1))
-        cfg = da.NetworkEffectsConfig()
-        da.AnalysisPlotter().network_effects(net_df, config=cfg, show=False)
+        da.network_effects(net_df, run)
         assert no_show == [] and sankey_calls == []
-        da.AnalysisPlotter().network_effects(net_df, config=cfg, show=True)
+        da.network_effects(net_df, replace(run, show=True))
         assert no_show == [1] and sankey_calls == [1]
 
-    def test_missing_combination_raises_keyerror(self, da, net_df):
+    def test_missing_combination_raises_keyerror(self, da, net_df, run):
         cfg = da.NetworkEffectsConfig(combinations=(da.NetworkTransition("GIS", "Amazonas"),))
         with pytest.raises(KeyError):
-            da.AnalysisPlotter().network_effects(net_df, config=cfg, show=False)
+            da.network_effects(net_df, run, cfg)
 
-    def test_input_dataframe_is_not_mutated(self, da, net_df):
+    def test_input_dataframe_is_not_mutated(self, da, net_df, run):
         before = net_df.copy()
-        da.AnalysisPlotter().network_effects(net_df, config=da.NetworkEffectsConfig(), show=False)
+        da.network_effects(net_df, run)
         pd.testing.assert_frame_equal(net_df, before)
 
-    def test_module_level_wrapper_delegates(self, da, net_df, cfg):
-        fig, sankey = da.network_effects(net_df, config=cfg, show=False)
+    def test_method_and_module_function_agree(self, da, net_df, run):
+        fig, sankey = da.AnalysisPlotter().network_effects(net_df, run)
         assert len(fig.axes) == 6 and isinstance(sankey, go.Figure)
-        assert (cfg.output_dir / "transfer_matrix,test.png").is_file()
+        assert (run.output_dir / "transfer_matrix,HL.png").is_file()
 
-    def test_quirk_wrapper_default_config_output_dir_is_frozen_at_import(self, da):
-        # QUIRK: the default config is built when the function is defined, so it points at the
-        # hardcoded OUTPUT_DIR and monkeypatching da.OUTPUT_DIR later has no effect on it.
-        default = da.network_effects.__defaults__[0]
-        assert default.output_dir == da.OUTPUT_DIR
-        assert default.plotname == "HL"
+    def test_baseline_and_treated_strength_choose_the_columns(self, da, net_df, run):
+        swapped = replace(run, baseline_strength=1.0, treated_strength=0.0)
+        fig, sankey = da.network_effects(net_df, swapped)
+        M = EXPECTED_NETWORK[("GIS", "AMOC")]          # left column now shows strength 1.0
+        protective = fig.axes[0].containers[1][0]
+        assert protective.get_height() == pytest.approx(M[1, 0])
+        destabilizing = fig.axes[0].containers[2][0]
+        assert destabilizing.get_height() == pytest.approx(M[0, 1])
+        # sankey follows treated_strength (0.0) when sankey_strength is not set
+        Ms = EXPECTED[("WAIS", "AMOC")]
+        assert list(sankey.data[0].link.value) == pytest.approx([Ms[0, 0], Ms[0, 1], Ms[1, 0], Ms[1, 1]])
+
+    def test_exclude_components_can_be_changed(self, da, net_df, run):
+        cfg = da.NetworkEffectsConfig(exclude_components=("AMOC",))
+        with pytest.raises(KeyError):                  # GIS -> AMOC is no longer available
+            da.network_effects(net_df, run, cfg)
+
+    def test_custom_time_column(self, da, net_df, run):
+        renamed = net_df.rename(columns={TIME: 1234})
+        fig, _ = da.network_effects(renamed, replace(run, time=1234))
+        assert len(fig.axes) == 6
+        with pytest.raises(KeyError):
+            da.network_effects(renamed, run)               # default time 50000 is not a column
+
+    def test_default_config_carries_no_paths(self, da):
+        # Previously the default config froze the hardcoded output folder at import time.
+        cfg = da.NetworkEffectsConfig()
+        assert not hasattr(cfg, "output_dir") and not hasattr(cfg, "plotname")
+        assert cfg.exclude_components == ("NINO",)
+        assert cfg.sankey_strength is None
+
+
+# =========================================================================== #
+# settings objects, run_analyses and main
+# =========================================================================== #
+class TestSettings:
+    def test_run_settings_defaults(self, da, tmp_path):
+        run = da.RunSettings(folder=tmp_path)
+        assert (run.output_dir, run.plotname, run.time, run.show) == (None, "HL", 50_000, True)
+        assert (run.baseline_strength, run.treated_strength) == (0.0, 1.0)
+
+    def test_run_settings_are_frozen(self, da, tmp_path):
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            da.RunSettings(folder=tmp_path).time = 1
+
+    def test_resample_defaults_match_the_original_grids(self, da):
+        cfg = da.ResampleConfig()
+        assert cfg.kernel == "epanechnikov" and cfg.bandwidth is None
+        assert list(cfg.axes) == ["T_lim", "T_peak", "t_conv"]
+        assert [len(a) for a in cfg.axes.values()] == [3, 17, 25]
+
+    def test_resample_axes_are_not_shared_between_instances(self, da):
+        a, b = da.ResampleConfig(), da.ResampleConfig()
+        assert a.axes is not b.axes
+
+    def test_influence_config_defaults(self, da):
+        cfg = da.InfluenceMatrixConfig()
+        assert (cfg.mode, cfg.exclude_components, cfg.amoc_timing, cfg.max_panels) == ("PF", ("REEF",), None, 5)
+
+
+class TestRunAnalyses:
+    @pytest.fixture
+    def calls(self, da, monkeypatch):
+        calls = []
+        for name in ("state_plot", "intervention_matrix", "network_effects"):
+            monkeypatch.setattr(da, name, lambda df, run, cfg=None, _n=name: calls.append((_n, run, cfg)) or _n.upper())
+        return calls
+
+    def test_runs_only_the_selected_analyses_in_the_given_order(self, da, run, calls):
+        results = da.run_analyses("df", run, ("network_effects", "state_plot"))
+        assert [c[0] for c in calls] == ["network_effects", "state_plot"]
+        assert results == {"network_effects": "NETWORK_EFFECTS", "state_plot": "STATE_PLOT"}
+
+    def test_passes_run_and_matching_config_to_each_analysis(self, da, run, calls):
+        sp, im_cfg, ne = da.StatePlotConfig(), da.InfluenceMatrixConfig(), da.NetworkEffectsConfig()
+        da.run_analyses("df", run, ("state_plot", "intervention_matrix", "network_effects"), sp, im_cfg, ne)
+        assert calls == [("state_plot", run, sp), ("intervention_matrix", run, im_cfg), ("network_effects", run, ne)]
+
+    def test_no_analyses_does_nothing(self, da, run, calls):
+        assert da.run_analyses("df", run, ()) == {} and calls == []
+
+    def test_unknown_analysis_raises_before_running_anything(self, da, run, calls):
+        with pytest.raises(ValueError, match="Unknown analyses"):
+            da.run_analyses("df", run, ("state_plot", "nope"))
+        assert calls == []
+
+
+class TestMain:
+    @pytest.fixture
+    def recorded(self, da, monkeypatch):
+        rec = {"style": 0, "loads": [], "run": None}
+        monkeypatch.setattr(da, "apply_paper_style", lambda *a, **k: rec.__setitem__("style", rec["style"] + 1))
+        monkeypatch.setattr(da, "load_longform_df", lambda path: rec["loads"].append(Path(path)) or "STATE_DF")
+        monkeypatch.setattr(da, "run_analyses", lambda *args: rec.__setitem__("run", args))
+        return rec
+
+    def test_main_applies_style_loads_data_and_dispatches(self, da, recorded):
+        da.main()
+        assert recorded["style"] == 1
+        assert [p.name for p in recorded["loads"]] == ["dataframe.csv"]   # timing data only loaded when needed
+        state_df, run, analyses, sp_cfg, im_cfg, ne_cfg = recorded["run"]
+        assert state_df == "STATE_DF"
+        assert isinstance(run, da.RunSettings) and run.folder == recorded["loads"][0].parent
+        assert tuple(analyses) == ("state_plot",)
+        assert sp_cfg.resample is not None            # same as the former random_overshoot=True
+        assert im_cfg.mode == "ATE" and im_cfg.amoc_timing is None
+        assert isinstance(ne_cfg, da.NetworkEffectsConfig)
