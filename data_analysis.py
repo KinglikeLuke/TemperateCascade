@@ -77,6 +77,11 @@ class FigureSize:
         return fig_width, fig_height
 
 
+def _spread_ticks(n_cells: int, n_ticks: int) -> np.ndarray:
+    """Roughly evenly spread, de-duplicated tick positions (cell indices) incl. first and last cell."""
+    return np.unique(np.round(np.linspace(0, n_cells - 1, n_ticks)).astype(int))
+
+
 @dataclass(frozen=True)
 class MatrixGrid:
     matrices: list[np.ndarray]
@@ -85,16 +90,18 @@ class MatrixGrid:
     x_ticklabels: np.ndarray | None = None
     y_ticks: np.ndarray | None = None
     y_ticklabels: np.ndarray | None = None
+    x_values: np.ndarray | None = None     # t_conv of the columns
+    y_values: np.ndarray | None = None     # T_peak of the rows
+    t_values: list[float] | None = None    # T_lim of the matrices
 
     @classmethod
     def from_impact_frame(
         cls,
-        impact_df: pd.DataFrame,
+        impact_df: pd.DataFrame | pd.Series,
         t_limits: Iterable[float] | None = None,
     ) -> "MatrixGrid":
         tlim_options = impact_df.index.get_level_values("T_lim").unique().sort_values()
-        if t_limits is None:
-            t_limits = tlim_options
+        t_limits = list(tlim_options if t_limits is None else t_limits)
 
         tconv = impact_df.index.get_level_values("t_conv").unique().sort_values()
         matrices = []
@@ -107,8 +114,8 @@ class MatrixGrid:
             titles.append(fr"$T_{{\mathrm{{lim}}}}={tlim:.{decimal}f}^\circ C$")
 
         tpeak = df_slice.index.get_level_values("T_peak").unique().sort_values()
-        x_ticks = np.int16(np.linspace(0, len(tconv) - 1, 4, endpoint=True))
-        y_ticks = np.int16(np.linspace(0, len(tpeak) - 1, 5, endpoint=True))
+        x_ticks = _spread_ticks(len(tconv), 4)
+        y_ticks = _spread_ticks(len(tpeak), 5)
         return cls(
             matrices=matrices,
             titles=titles,
@@ -116,17 +123,29 @@ class MatrixGrid:
             x_ticklabels=np.int16(tconv.round(0))[x_ticks],
             y_ticks=y_ticks,
             y_ticklabels=tpeak.round(1)[y_ticks],
+            x_values=np.asarray(tconv, dtype=float),
+            y_values=np.asarray(tpeak, dtype=float),
+            t_values=[float(t) for t in t_limits],
         )
 
     def with_titles(self, titles: list[str]) -> "MatrixGrid":
-        return MatrixGrid(
-            matrices=self.matrices,
-            titles=titles,
-            x_ticks=self.x_ticks,
-            x_ticklabels=self.x_ticklabels,
-            y_ticks=self.y_ticks,
-            y_ticklabels=self.y_ticklabels,
+        return replace(self, titles=titles)
+
+    def select(self, indices: list[int]) -> "MatrixGrid":
+        """Keep only the matrices (and titles / T_lim values) at ``indices``."""
+        return replace(
+            self,
+            matrices=[self.matrices[i] for i in indices],
+            titles=[self.titles[i] for i in indices],
+            t_values=None if self.t_values is None else [self.t_values[i] for i in indices],
         )
+
+
+def _index_of_tlim(t_values: list[float], target: float, name: str) -> int:
+    matches = np.flatnonzero(np.isclose(t_values, target))
+    if len(matches) == 0:
+        raise ValueError(f"{name}={target} is not one of the T_lim values in the data: {t_values}.")
+    return int(matches[0])
 
 
 @dataclass(frozen=True)
@@ -149,8 +168,6 @@ class InfluenceResult:
 @dataclass(frozen=True)
 class InfluenceMatrixPlotConfig:
     mode: str = "ATE"
-    plotname: str | None = None
-    output_dir: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -176,7 +193,8 @@ class RunSettings:
     """Everything that is chosen once per run and shared by all analyses (set in main())."""
     folder: Path                                  # where dataframe.csv / timing_dataframe.csv live
     output_dir: Path | None = None                # None -> nothing is saved
-    plotname: str | None = "HL"                   # suffix of saved file names
+    plotname: str | None = "HL"                   # suffix of saved file names (omitted if None)
+    formats: tuple[str, ...] = ("pdf", "png")     # matplotlib figures; plotly figures are saved as html
     time: int = 50_000                            # which time column of the data to analyse
     show: bool = True
     # Strength levels. state_plot plots (treated - baseline); intervention_matrix uses the baseline
@@ -202,14 +220,31 @@ class ResampleConfig:
     bandwidth: dict[str, float] | None = None     # None -> one grid spacing per axis
 
 
+@dataclass(frozen=True)
+class OvershootIllustration:
+    """
+    Overshoot scenario drawn as a schematic inset in the last state_plot panel. T_peak and t_conv
+    also pick the highlighted grid cell (the nearest one); T_lim only shapes the schematic.
+    """
+    T_lim: float = 1.0
+    T_peak: float = 4.0
+    t_conv: float = 300.0
+
+
 @dataclass(frozen=True, eq=False)
 class StatePlotConfig:
+    plot_value: str = "impact"                    # "impact" (treated - baseline) or "z_score" (impact / its standard error)
+    overshoot_inset: OvershootIllustration | None = None   # None -> no inset (needs overshoot_characterisation.py otherwise)
     resample: ResampleConfig | None = None        # None -> data already lies on a grid ("exact")
     detail_components: tuple[str, ...] = ("AMOC", "Amazonas", "GIS")   # lower row, exactly three
-    tlim_index: int = 2                           # which T_lim panel the lower row shows
+    detail_t_lim: float = 2.0                     # T_lim shown in the lower row (looked up by value)
+    t_lims: tuple[float, ...] | None = None       # T_lim panels of the top row (max. three); None -> all in the data
     exclude_components: tuple[str, ...] = ()
+    min_neff: float = 3.0                         # cells smoothed from fewer effective samples are left blank
 
     def __post_init__(self) -> None:
+        if self.plot_value not in {"impact", "z_score"}:
+            raise ValueError("plot_value must be 'impact' or 'z_score'.")
         if len(self.detail_components) != 3:
             raise ValueError("detail_components must name exactly three components (2x3 layout).")
 
@@ -248,7 +283,7 @@ class InfluenceMatrixConfig:
     max_panels: int = 5                           # fewer grid points -> one figure each, else averaged
 
 
-def calculate_clean_ticks(vmin: float, vmax: float, target_ticks: int = 5) -> np.ndarray:
+def calculate_clean_ticks(vmin: float, vmax: float, target_ticks: int = 5, max_ticks: int = 20) -> np.ndarray:
     bounds = np.asarray([vmin, vmax], dtype=float)
     if not np.all(np.isfinite(bounds)):
         return np.array([])
@@ -265,6 +300,11 @@ def calculate_clean_ticks(vmin: float, vmax: float, target_ticks: int = 5) -> np
             break
         if np.ceil(data_range / interval) >= target_ticks:
             preferred_interval = interval
+
+    if data_range / preferred_interval > max_ticks:     # huge ranges: never build millions of ticks
+        raw = data_range / max_ticks
+        magnitude = 10.0 ** np.floor(np.log10(raw))
+        preferred_interval = next(m * magnitude for m in (1, 2, 2.5, 5, 10) if m * magnitude >= raw)
 
     start = np.ceil(vmin / preferred_interval) * preferred_interval
     ticks = np.round(np.array([vmin, *np.arange(start, vmax, preferred_interval), vmax]), 2)
@@ -564,9 +604,9 @@ def _with_amoc_timing_signal(state_series: pd.Series, timing: AmocTiming, streng
     return adjusted_state
 
 
-def overshoot_plot(ax: Axes) -> None:
+def overshoot_plot(ax: Axes, illustration: OvershootIllustration = OvershootIllustration()) -> None:
     from overshoot_characterisation import overshoot_trajectory, fit_parameters
-    vals = {"T_lim": 1.0, "t_conv": 300, "T_max": 4.0}
+    vals = {"T_lim": illustration.T_lim, "t_conv": illustration.t_conv, "T_max": illustration.T_peak}
     params = fit_parameters(1, **vals)
     forcing = lambda t: overshoot_trajectory(t, 1.0, **params)
     time = np.linspace(0, 500, 100)
@@ -741,11 +781,25 @@ def imshow_grid(grid: MatrixGrid, config: GridPlotConfig) -> tuple[Figure, list[
 
     return fig, axes_list
 
-def plot_overshoot_inset(ax: Axes) -> None:
+def _grid_cell(grid: MatrixGrid, illustration: OvershootIllustration) -> tuple[int, int]:
+    """(column, row) of the grid cell nearest to the illustration's t_conv / T_peak."""
+    cell = []
+    for values, value, name in ((grid.x_values, illustration.t_conv, "t_conv"),
+                                (grid.y_values, illustration.T_peak, "T_peak")):
+        step = float(np.median(np.diff(values))) if len(values) > 1 else 1.0
+        if value < values.min() - step / 2 or value > values.max() + step / 2:
+            raise ValueError(f"Overshoot illustration {name}={value} lies outside the plotted grid "
+                             f"[{values.min():g}, {values.max():g}].")
+        cell.append(int(np.argmin(np.abs(values - value))))
+    return cell[0], cell[1]
+
+
+def plot_overshoot_inset(ax: Axes, illustration: OvershootIllustration, cell: tuple[int, int]) -> None:
+    """Highlight grid cell ``cell`` = (column, row) of ``ax`` and draw the overshoot schematic into an inset."""
     overshoot_ax = ax.inset_axes((0.49, 0.15, 0.5, 0.5))
     overshoot_ax.patch.set_alpha(0.0)
     inset_indicator = ax.indicate_inset(
-        (1.5, 1.5, 1, 1),
+        (cell[0] - 0.5, cell[1] - 0.5, 1, 1),
         inset_ax=overshoot_ax,
         edgecolor="k",
         alpha=1,
@@ -758,7 +812,7 @@ def plot_overshoot_inset(ax: Axes) -> None:
     inset_indicator.connectors[1].set(visible=True)
     inset_indicator.connectors[3].set(visible=False)
     inset_indicator.rectangle.set(edgecolor="w")
-#        overshoot_plot(overshoot_ax)
+    overshoot_plot(overshoot_ax, illustration)
 
 def state_plot(
     state_df: pd.DataFrame | pd.Series,
@@ -786,15 +840,34 @@ def state_plot(
     for component in state_df.index.get_level_values("component").unique():
         comp = state_df.xs(component, level="component")
         a, b = comp.xs(run.treated_strength, level="strength"), comp.xs(run.baseline_strength, level="strength")
-        impact = a.iloc[:, 0] - b.iloc[:, 0]
-        impact_se = np.sqrt(a[f"{time}_se"] ** 2 + b[f"{time}_se"] ** 2)  # replace "value" with your column name
+        impact = a[time] - b[time]
+        impact_se = np.sqrt(a[f"{time}_se"] ** 2 + b[f"{time}_se"] ** 2)
 
-        impact_df = impact.to_frame()  # index = (T_lim, T_peak, t_conv)
-        impact_se_df = impact_se.to_frame()
-        cfgs[component] = MatrixGrid.from_impact_frame(impact/impact_se)  # z-score
+        impact_df = impact.to_frame("impact")  # index = (T_lim, T_peak, t_conv)
+        impact_se_df = impact_se.to_frame("impact_se")
+        if cfg.plot_value == "impact":
+            plotted = impact_df["impact"]
+        else:
+            plotted = impact_df["impact"] / impact_se_df["impact_se"]  # z-score
+        # Sparse cells (kernel edge, few samples) have a meaningless standard error: leave them blank.
+        well_sampled = (a[f"{time}_neff"] >= cfg.min_neff) & (b[f"{time}_neff"] >= cfg.min_neff)
+        plotted = plotted.where(well_sampled)
+        cfgs[component] = MatrixGrid.from_impact_frame(plotted)
 
-    total_titles = [f"{chr(97 + i)}) {title}" for i, title in enumerate(cfgs["total"].titles)]
-    total_grid = cfgs["total"].with_titles(total_titles)
+    label = "Impact on" if cfg.plot_value == "impact" else "z-score of impact on"
+    inset_cell = None
+    if cfg.overshoot_inset is not None:
+        inset_cell = _grid_cell(cfgs["total"], cfg.overshoot_inset)   # fail early if outside the grid
+
+    all_tlims = cfgs["total"].t_values
+    top_tlims = all_tlims if cfg.t_lims is None else list(cfg.t_lims)
+    if len(top_tlims) > 3:
+        raise ValueError(f"The top row fits at most three T_lim panels, got {len(top_tlims)}: choose them with t_lims.")
+    top_indices = [_index_of_tlim(all_tlims, t, "t_lims") for t in top_tlims]
+    detail_index = _index_of_tlim(all_tlims, cfg.detail_t_lim, "detail_t_lim")
+
+    total_grid = cfgs["total"].select(top_indices)
+    total_grid = total_grid.with_titles([f"{chr(97 + i)}) {title}" for i, title in enumerate(total_grid.titles)])
     fig, axes = imshow_grid(
         total_grid,
         GridPlotConfig(
@@ -803,13 +876,15 @@ def state_plot(
             size=FigureSize("article"),
             xlabel="Convergence time / a",
             ylabel=r"Peak temperature / $^\circ C$",
-            cbar_label=r"Impact on total",
+            cbar_label=f"{label} total",
             cmap="seismic"
         ),
     )
 
+    for ax in axes[len(top_indices):3]:      # fewer than three T_lim panels: hide the unused ones
+        ax.set_visible(False)
+
     elements = list(cfg.detail_components)
-    tlim_index = cfg.tlim_index
     state_plots = np.array([cfgs[element].matrices for element in elements])
     finite = state_plots[np.isfinite(state_plots)]
     vmin = float(np.min(finite))
@@ -820,7 +895,7 @@ def state_plot(
     image = None
     for i, (ax, component) in enumerate(zip(axes[3:], elements)):
         image = ax.imshow(
-            cfgs[component].matrices[tlim_index],
+            cfgs[component].matrices[detail_index],
             origin="lower",
             aspect="auto",
             cmap="seismic",
@@ -829,14 +904,13 @@ def state_plot(
         ax.set_title(f"{chr(100 + i)}) {component}", loc="left", fontsize="medium")
     if image is not None:
         colorbar = fig.colorbar(image, ax=axes[3:])
-        colorbar.set_label("Impact on element", fontsize="small")
+        colorbar.set_label(f"{label} element", fontsize="small")
         colorbar.ax.set_ylim(vmin, vmax)
         ticks = calculate_clean_ticks(vmin, vmax, 3)
         colorbar.ax.set_yticks(ticks[np.isfinite(ticks)])
 
-    #plot_overshoot_inset(axes[-1])
-    if run.show:
-        plt.show()
+    if cfg.overshoot_inset is not None:
+        plot_overshoot_inset(axes[-1], cfg.overshoot_inset, inset_cell)
     return fig, axes
 
 def plot_influence_matrix(
@@ -869,12 +943,6 @@ def plot_influence_matrix(
 
         _configure_influence_colorbar(fig, component_heatmap, comp_cmap_ax, component_values, config.mode, 4)
         _configure_influence_colorbar(fig, total_heatmap, total_cmap_ax, total_values, config.mode, 4)
-
-        if config.plotname:
-            # fig.suptitle(f"Causal effect on {config.plotname} trajectory, ", fontsize="medium")
-            if config.output_dir:
-                config.output_dir.mkdir(parents=True, exist_ok=True)
-                fig.savefig(config.output_dir / f"{config.mode},{config.plotname}.png")
 
     return figures
 
@@ -933,13 +1001,6 @@ def network_effects(
 
     sankey_strength = run.treated_strength if config.sankey_strength is None else config.sankey_strength
     sankey_fig = sankey(tip_series, config.sankey_transition, sankey_strength)
-    if run.output_dir:
-        run.output_dir.mkdir(parents=True, exist_ok=True)
-        for ext in ("pdf", "png"):
-            fig.savefig(run.output_dir / f"transfer_matrix,{run.plotname}.{ext}")
-    if run.show:
-        plt.show()
-        sankey_fig.show()
     return fig, sankey_fig
 
 def sankey(tip_series: pd.Series, transition: NetworkTransition, strength: float) -> go.Figure:
@@ -1072,11 +1133,62 @@ def intervention_matrix(
         result.matrix,
         components,
         interventions,
-        InfluenceMatrixPlotConfig(mode=cfg.mode, output_dir=run.output_dir, plotname=run.plotname),
+        InfluenceMatrixPlotConfig(mode=cfg.mode),
     )
-    if run.show:
-        plt.show()
     return figures
+
+
+def save_figure(
+    fig: Figure | go.Figure,
+    run: RunSettings,
+    stem: str,
+    suffix: str | int | None = None,
+) -> list[Path]:
+    """
+    Save ``fig`` as ``run.output_dir / "<stem>,<plotname>[,<suffix>].<ext>"``.
+
+    Matplotlib figures are written in every format of ``run.formats``; plotly figures as one html
+    file. The plotname and suffix parts are left out when None. Returns the written paths
+    (empty if ``run.output_dir`` is None).
+    """
+    if run.output_dir is None:
+        return []
+    run.output_dir.mkdir(parents=True, exist_ok=True)
+    name = ",".join(str(part) for part in (stem, run.plotname, suffix) if part is not None and part != "")
+    if isinstance(fig, go.Figure):
+        path = run.output_dir / f"{name}.html"
+        fig.write_html(path, include_plotlyjs="cdn")
+        return [path]
+    paths = [run.output_dir / f"{name}.{ext}" for ext in run.formats]
+    for path in paths:
+        fig.savefig(path)
+    return paths
+
+
+def save_results(
+    results: dict[str, object],
+    run: RunSettings,
+    influence_cfg: InfluenceMatrixConfig | None = None,
+) -> list[Path]:
+    """Save everything returned by run_analyses (file stems: state_plot, <mode>, transfer_matrix, sankey)."""
+    saved: list[Path] = []
+    for name, result in results.items():
+        if name == "state_plot":
+            saved += save_figure(result[0], run, "state_plot")
+        elif name == "intervention_matrix":
+            mode = (influence_cfg or InfluenceMatrixConfig()).mode
+            for i, fig in enumerate(result):
+                saved += save_figure(fig, run, mode, suffix=i if len(result) > 1 else None)
+        elif name == "network_effects":
+            saved += save_figure(result[0], run, "transfer_matrix")
+            saved += save_figure(result[1], run, "sankey")
+    return saved
+
+
+def show_results(results: dict[str, object]) -> None:
+    plt.show()
+    if "network_effects" in results:
+        results["network_effects"][1].show()
 
 
 ANALYSES = ("state_plot", "intervention_matrix", "network_effects")
@@ -1120,7 +1232,11 @@ def main() -> None:
     )
     analyses = ("state_plot",)          # any of: "state_plot", "intervention_matrix", "network_effects"
 
-    state_plot_cfg = StatePlotConfig(resample=ResampleConfig())     # resample=None: data is on a grid
+    state_plot_cfg = StatePlotConfig(
+        plot_value="impact",                  # or "z_score"
+        resample=ResampleConfig(),            # None: data is on a grid
+        overshoot_inset=None,                 # OvershootIllustration() draws the schematic inset
+    )
     influence_cfg = InfluenceMatrixConfig(mode="ATE")
     network_cfg = NetworkEffectsConfig()
 
@@ -1137,7 +1253,10 @@ def main() -> None:
         # timing_df = timing_df.xs("HL", level="t_conv")
         influence_cfg = replace(influence_cfg, amoc_timing=AmocTiming(timing_df, amoc_timing_mode, amoc_timing_cutoff))
 
-    run_analyses(state_df, run, analyses, state_plot_cfg, influence_cfg, network_cfg)
+    results = run_analyses(state_df, run, analyses, state_plot_cfg, influence_cfg, network_cfg)
+    save_results(results, run, influence_cfg)
+    if run.show:
+        show_results(results)
 
 
 if __name__ == "__main__":

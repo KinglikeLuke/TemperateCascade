@@ -148,6 +148,16 @@ def random_overshoot_state_df(p_tip, n_points=3000, seed=0) -> pd.DataFrame:
     return pd.concat(frames).set_index(_index_names(False)).sort_index()
 
 
+def deterministic_grid_df(counts: dict, n_lhc=10, comps=("AMOC", "Amazonas", "GIS", "WAIS")) -> pd.DataFrame:
+    """Grid data without intervention/state: {(component, strength): n_tipped of n_lhc}, others never tip."""
+    idx = pd.MultiIndex.from_product(
+        [comps, (0.0, 1.0), range(n_lhc), (0.0, 1.0, 2.0), (2.0, 3.0, 4.0, 5.0), (100.0, 200.0, 300.0, 400.0, 500.0)],
+        names=_index_names(False))
+    comp, strength, lhc = (idx.get_level_values(n) for n in ("component", "strength", "lhc"))
+    k = np.array([counts.get((c, s_), 0) for c, s_ in zip(comp, strength)])
+    return pd.DataFrame({TIME: np.where(lhc < k, 1.0, -1.0)}, index=idx)
+
+
 def counted_state_df(
     counts: dict,                 # {(intervention, state, component): n_tipped_of_n_lhc}
     comps=("AMOC", "GIS", "WAIS", "total"),
@@ -231,6 +241,30 @@ def state_plot_result(da):
     return da.state_plot(df, da.RunSettings(folder=Path("."), show=False))
 
 
+@pytest.fixture(scope="module")
+def z_plot_result(da):
+    df = probabilistic_state_df(_drive_amoc)
+    cfg = da.StatePlotConfig(plot_value="z_score")
+    return da.state_plot(df, da.RunSettings(folder=Path("."), show=False), cfg)
+
+
+def _t_lim_dependent_df(tlims=(0.0, 1.0, 2.0)) -> pd.DataFrame:
+    """AMOC impact is 0.5 everywhere except at T_lim == 0, where it is 0 (grid data, 10 samples)."""
+    df = deterministic_grid_df({("AMOC", 1.0): 7, ("AMOC", 0.0): 2})
+    if tuple(tlims) != (0.0, 1.0, 2.0):
+        extra = [df.rename(index={2.0: t}, level="T_lim") for t in tlims if t not in (0.0, 1.0, 2.0)]
+        df = pd.concat([df, *extra]).sort_index()
+    idx = df.index.to_frame(index=False)
+    flip = ((idx["component"] == "AMOC") & (idx["strength"] == 1.0) & (idx["T_lim"] == 0.0)).to_numpy()
+    same_as_baseline = (idx["lhc"] < 2).to_numpy()
+    df.loc[flip, TIME] = np.where(same_as_baseline[flip], 1.0, -1.0)
+    return df
+
+
+def _panel(axes, i):
+    return np.ma.filled(axes[i].images[0].get_array().astype(float), np.nan)
+
+
 class TestStatePlot:
 
     def test_returns_figure_and_six_axes(self, state_plot_result):
@@ -256,43 +290,60 @@ class TestStatePlot:
         assert fig._supxlabel.get_text() == "Convergence time / a"
         assert fig._supylabel.get_text() == r"Peak temperature / $^\circ C$"
 
-    def test_x_ticks_use_four_evenly_spaced_tconv_values(self, state_plot_result):
-        # QUIRK: linspace(0, 4, 4) is truncated to int16 -> positions 0,1,2,4 (not evenly spaced)
+    def test_x_ticks_are_rounded_not_truncated(self, state_plot_result):
+        # Was a QUIRK: truncation gave positions 0,1,2,4. Rounding gives 0,1,3,4 (labels 100,200,400,500).
         _, axes = state_plot_result
         ax = axes[-1]
-        assert list(ax.get_xticks()) == [0, 1, 2, 4]
-        assert [t.get_text() for t in ax.get_xticklabels()] == ["100", "200", "300", "500"]
+        assert list(ax.get_xticks()) == [0, 1, 3, 4]
+        assert [t.get_text() for t in ax.get_xticklabels()] == ["100", "200", "400", "500"]
 
-    def test_driven_component_has_strongly_positive_z_score(self, state_plot_result):
+    def test_y_ticks_have_no_duplicates_on_small_grids(self, state_plot_result):
+        # 4 T_peak values with 5 requested ticks used to give positions 0,0,1,2,3 (duplicate label)
         _, axes = state_plot_result
-        amoc = np.ma.filled(axes[3].images[0].get_array().astype(float), np.nan)
-        assert np.nanmean(amoc) > 3
+        assert list(axes[0].get_yticks()) == [0, 1, 2, 3]
+        assert [t.get_text() for t in axes[0].get_yticklabels()] == ["2.0", "3.0", "4.0", "5.0"]
 
-    def test_undriven_components_have_z_scores_near_zero(self, state_plot_result):
+    def test_default_plots_the_impact_itself(self, state_plot_result):
+        # AMOC tips with p=0.8 (strength 1) vs 0.2 (strength 0): impact ~ +0.6, never beyond +-1
         _, axes = state_plot_result
-        for ax in axes[4:]:  # Amazonas, GIS
-            z = np.ma.filled(ax.images[0].get_array().astype(float), np.nan)
-            assert abs(np.nanmean(z)) < 1
+        amoc = _panel(axes, 3)
+        assert 0.45 < np.nanmean(amoc) < 0.75
+        assert np.nanmax(np.abs(amoc)) <= 1.0
+
+    def test_undriven_components_have_impact_near_zero(self, state_plot_result):
+        _, axes = state_plot_result
+        for i in (4, 5):  # Amazonas, GIS
+            assert abs(np.nanmean(_panel(axes, i))) < 0.15
 
     def test_total_panels_reflect_extra_tipped_component(self, state_plot_result):
-        # total = number of tipped components, so AMOC being driven shows up as positive impact
+        # total = number of tipped components, so AMOC being driven shows up as ~ +0.6
         _, axes = state_plot_result
-        for ax in axes[:3]:
-            z = np.ma.filled(ax.images[0].get_array().astype(float), np.nan)
-            assert np.nanmean(z) > 0
+        for i in range(3):
+            assert 0.35 < np.nanmean(_panel(axes, i)) < 0.85
+
+    def test_z_score_mode_driven_component_is_strongly_positive(self, z_plot_result):
+        _, axes = z_plot_result
+        assert np.nanmean(_panel(axes, 3)) > 3
+
+    def test_z_score_mode_undriven_components_are_near_zero(self, z_plot_result):
+        _, axes = z_plot_result
+        for i in (4, 5):
+            assert abs(np.nanmean(_panel(axes, i))) < 1
+
+    def test_z_score_mode_total_panels_are_positive(self, z_plot_result):
+        _, axes = z_plot_result
+        for i in range(3):
+            assert np.nanmean(_panel(axes, i)) > 0
 
     def test_two_colorbars(self, state_plot_result):
         fig, _ = state_plot_result
         # 6 image axes + 2 colorbars
         assert len(fig.axes) == 8
 
-    def test_show_flag_controls_plt_show(self, da, run, no_show):
+    def test_never_shows_or_saves_by_itself(self, da, run, no_show, tmp_path):
         df = probabilistic_state_df(_drive_amoc, n_lhc=5)
-        da.state_plot(df, run)
-        assert no_show == []
         da.state_plot(df, replace(run, show=True))
-        assert no_show == [1]
-
+        assert no_show == [] and list(tmp_path.iterdir()) == []
     @pytest.fixture
     def tick_spy(self, da, monkeypatch):
         """
@@ -310,7 +361,7 @@ class TestStatePlot:
 
     def test_random_overshoot_resamples_onto_fixed_grid(self, da, run, tick_spy):
         df = random_overshoot_state_df(_drive_amoc)
-        cfg = da.StatePlotConfig(resample=da.ResampleConfig())
+        cfg = da.StatePlotConfig(resample=da.ResampleConfig(), plot_value="z_score")
         fig, axes = da.state_plot(df, run, cfg)
         # T_peak: arange(2, 6.1, 0.25) -> 17 rows; t_conv: arange(100, 1001, 37.5) -> 25 cols
         assert all(ax.images[0].get_array().shape == (17, 25) for ax in axes)
@@ -318,15 +369,31 @@ class TestStatePlot:
         assert np.nanmean(amoc) > 1
         assert np.isfinite(amoc).mean() > 0.5   # cells outside the kernel support are NaN
 
-    def test_quirk_random_overshoot_z_scores_can_explode(self, da, run, tick_spy):
-        # QUIRK: near-empty cells at the edge of the kernel support get a standard error ~ 0,
-        # so z = impact / se is astronomically large (1e6..1e8). calculate_clean_ticks then builds
-        # a tick array with that many entries and the real function runs out of memory.
-        # Fix idea: mask cells with n_eff < some minimum, or cap the number of ticks.
+    def test_sparse_edge_cells_are_masked_so_z_scores_stay_moderate(self, da, run, tick_spy):
+        # Was a QUIRK: edge cells with a standard error ~ 0 gave z ~ 1e7 and an out-of-memory tick array.
         df = random_overshoot_state_df(_drive_amoc)
-        da.state_plot(df, run, da.StatePlotConfig(resample=da.ResampleConfig()))
-        widest = max(vmax - vmin for vmin, vmax in tick_spy)
-        assert widest > 1e4
+        cfg = da.StatePlotConfig(resample=da.ResampleConfig(), plot_value="z_score")
+        da.state_plot(df, run, cfg)
+        assert max(vmax - vmin for vmin, vmax in tick_spy) < 1e3
+
+    def test_min_neff_zero_switches_the_mask_off(self, da, run, tick_spy):
+        df = random_overshoot_state_df(_drive_amoc)
+        cfg = da.StatePlotConfig(resample=da.ResampleConfig(), plot_value="z_score", min_neff=0.0)
+        da.state_plot(df, run, cfg)
+        assert max(vmax - vmin for vmin, vmax in tick_spy) > 1e4
+
+    def test_min_neff_blanks_more_cells_on_sparse_data(self, da, run, tick_spy):
+        df = random_overshoot_state_df(_drive_amoc, n_points=800)
+        blank = lambda m: np.isnan(_panel(da.state_plot(df, run, da.StatePlotConfig(
+            resample=da.ResampleConfig(), min_neff=m))[1], 3)).sum()
+        assert blank(3.0) > blank(0.0)
+
+    def test_min_neff_does_not_touch_well_sampled_grid_data(self, da, run):
+        df = probabilistic_state_df(_drive_amoc, n_lhc=5)          # every cell has n_eff = 5
+        _, default = da.state_plot(df, run)
+        _, at_limit = da.state_plot(df, run, da.StatePlotConfig(min_neff=5.0))
+        for i in range(6):
+            np.testing.assert_array_equal(_panel(default, i), _panel(at_limit, i))
 
     def test_custom_time_column(self, da, run):
         df = probabilistic_state_df(_drive_amoc, n_lhc=8).rename(columns={TIME: 1234})
@@ -338,20 +405,23 @@ class TestStatePlot:
         with pytest.raises(KeyError):
             da.state_plot(df, run)  # needs "Amazonas"
 
-    def test_fewer_than_three_tlims_raises(self, da, run):
-        # QUIRK: tlim_index = 2 is hardcoded for the lower row
+    def test_fewer_than_three_tlims_works_if_detail_t_lim_exists(self, da, run):
+        # Was a QUIRK (IndexError from a hardcoded index 2): detail_t_lim is looked up by value now.
         df = probabilistic_state_df(_drive_amoc, tlims=(0.0, 1.0), n_lhc=5)
-        with pytest.raises(IndexError):
+        with pytest.raises(ValueError, match="detail_t_lim=2.0"):
             da.state_plot(df, run)
+        _, axes = da.state_plot(df, run, da.StatePlotConfig(detail_t_lim=1.0))
+        assert [ax.get_visible() for ax in axes] == [True, True, False, True, True, True]
 
 
 class TestStatePlotConfigOptions:
     def test_baseline_and_treated_strength_define_the_sign_of_the_impact(self, da, run):
         df = probabilistic_state_df(_drive_amoc, n_lhc=15)
         swapped = replace(run, baseline_strength=1.0, treated_strength=0.0)
-        _, axes = da.state_plot(df, swapped)
-        amoc = np.ma.filled(axes[3].images[0].get_array().astype(float), np.nan)
-        assert np.nanmean(amoc) < -3
+        _, axes = da.state_plot(df, swapped, da.StatePlotConfig(plot_value="z_score"))
+        assert np.nanmean(_panel(axes, 3)) < -3
+        _, axes = da.state_plot(df, swapped)                      # impact mode: sign flips as well
+        assert np.nanmean(_panel(axes, 3)) < -0.45
 
     def test_detail_components_choose_the_lower_row(self, da, run):
         df = probabilistic_state_df(_drive_amoc, n_lhc=5)
@@ -359,10 +429,36 @@ class TestStatePlotConfigOptions:
         _, axes = da.state_plot(df, run, cfg)
         assert [ax.get_title(loc="left") for ax in axes[3:]] == ["d) WAIS", "e) GIS", "f) AMOC"]
 
-    def test_tlim_index_selects_the_lower_row_panel(self, da, run):
-        df = probabilistic_state_df(_drive_amoc, n_lhc=5)
-        _, axes = da.state_plot(df, run, da.StatePlotConfig(tlim_index=0))
-        assert axes[3].images[0].get_array().shape == (4, 5)
+    def test_detail_t_lim_selects_the_lower_row_by_value(self, da, run):
+        df = _t_lim_dependent_df()
+        _, axes = da.state_plot(df, run, da.StatePlotConfig(detail_t_lim=2.0))
+        np.testing.assert_allclose(_panel(axes, 3), 0.5)
+        _, axes = da.state_plot(df, run, da.StatePlotConfig(detail_t_lim=0.0))
+        np.testing.assert_allclose(_panel(axes, 3), 0.0)
+
+    def test_detail_t_lim_must_exist_in_the_data(self, da, run):
+        with pytest.raises(ValueError, match=r"detail_t_lim=2.5 is not one of the T_lim values"):
+            da.state_plot(_t_lim_dependent_df(), run, da.StatePlotConfig(detail_t_lim=2.5))
+
+    def test_t_lims_choose_the_top_row_panels(self, da, run):
+        _, axes = da.state_plot(_t_lim_dependent_df(), run, da.StatePlotConfig(t_lims=(1.0, 2.0), detail_t_lim=0.0))
+        titles = [ax.get_title(loc="left") for ax in axes[:3]]
+        assert "T_{\\mathrm{lim}}=1^" in titles[0] and "T_{\\mathrm{lim}}=2^" in titles[1]
+        assert titles[0].startswith("a) ") and titles[1].startswith("b) ")
+        assert [ax.get_visible() for ax in axes[:3]] == [True, True, False]    # unused third panel is hidden
+        assert all(ax.get_visible() for ax in axes[3:])
+
+    def test_more_than_three_tlims_in_the_data_need_an_explicit_choice(self, da, run):
+        # Was a QUIRK: the extra matrices spilled into the lower row and were drawn over.
+        df = _t_lim_dependent_df(tlims=(0.0, 1.0, 2.0, 3.0))
+        with pytest.raises(ValueError, match="at most three"):
+            da.state_plot(df, run, da.StatePlotConfig(detail_t_lim=3.0))
+        _, axes = da.state_plot(df, run, da.StatePlotConfig(t_lims=(0.0, 1.0, 3.0), detail_t_lim=3.0))
+        assert len(axes) == 6 and all(ax.get_visible() for ax in axes)
+
+    def test_unknown_t_lims_value_raises(self, da, run):
+        with pytest.raises(ValueError, match="t_lims=7.0"):
+            da.state_plot(_t_lim_dependent_df(), run, da.StatePlotConfig(t_lims=(0.0, 7.0)))
 
     def test_exclude_components_are_removed_before_the_total(self, da, run):
         df = probabilistic_state_df(_drive_amoc, n_lhc=20)
@@ -510,41 +606,33 @@ class TestInterventionMatrixValues:
         assert "REEF" not in [t.get_text() for t in comp_ax.get_xticklabels()]
         assert "REEF" not in [t.get_text() for t in comp_ax.get_yticklabels()]
 
-    def test_show_flag_controls_plt_show(self, da, state_df, run, no_show):
-        im(da, run, state_df, mode="ATE")
-        assert no_show == []
+    def test_never_shows_or_saves_by_itself(self, da, run, state_df, no_show, tmp_path):
         im(da, replace(run, show=True), state_df, mode="ATE")
-        assert no_show == [1]
-
+        assert no_show == [] and list(tmp_path.iterdir()) == []
     def test_missing_time_column_raises(self, da, state_df, run):
         with pytest.raises(KeyError):
             im(da, replace(run, time=999), state_df)
 
 
 class TestInterventionMatrixOutputs:
-    def test_png_is_saved_as_mode_comma_HL(self, da, run):
+    def test_returns_figures_without_writing_files(self, da, run, tmp_path):
         im(da, run, counted_state_df(COUNTS), mode="ATE")
-        assert [p.name for p in run.output_dir.iterdir()] == ["ATE,HL.png"]
-        im(da, run, counted_state_df(COUNTS), mode="PF")
-        assert sorted(p.name for p in run.output_dir.iterdir()) == ["ATE,HL.png", "PF,HL.png"]
-
-    def test_output_dir_is_created_if_missing(self, da, run, tmp_path):
-        target = tmp_path / "does" / "not" / "exist"
-        im(da, replace(run, output_dir=target), counted_state_df(COUNTS), mode="ATE")
-        assert (target / "ATE,HL.png").is_file()
-
+        assert list(tmp_path.iterdir()) == []
+    def test_few_grid_points_give_one_figure_per_point_again(self, da, run):
+        assert len(im(da, run, multi_point_state_df(tpeaks=(2.0, 3.0)), mode="ATE")) == 2
     def test_few_grid_points_give_one_figure_per_point(self, da, run):
         df = multi_point_state_df(tpeaks=(2.0, 3.0, 4.0))
         figs = im(da, run, df, mode="ATE")
         assert len(figs) == 3
 
-    def test_quirk_all_figures_share_one_filename(self, da, run):
-        # QUIRK: with 3 figures only ONE png exists, because every figure is saved to the same
-        # path and the last one wins. Decide in the refactor whether that is intended.
+    def test_multiple_figures_get_numbered_files(self, da, run, tmp_path):
+        # Was a QUIRK (all figures overwrote one file). save_results numbers them now.
         df = multi_point_state_df(tpeaks=(2.0, 3.0, 4.0))
-        im(da, run, df, mode="ATE")
-        assert len(list(run.output_dir.glob("*.png"))) == 1
-
+        figs = im(da, run, df, mode="ATE")
+        paths = da.save_results({"intervention_matrix": figs}, run, da.InfluenceMatrixConfig(mode="ATE"))
+        assert sorted(p.name for p in paths) == sorted(
+            f"ATE,HL,{i}.{ext}" for i in range(3) for ext in ("pdf", "png"))
+        assert len(list(tmp_path.glob("*.png"))) == 3
     def test_five_or_more_grid_points_collapse_to_one_averaged_figure(self, da, run):
         df = multi_point_state_df(tpeaks=(2.0, 3.0, 4.0, 5.0, 6.0, 7.0))
         figs = im(da, run, df, mode="ATE")
@@ -561,10 +649,6 @@ class TestInterventionMatrixOutputs:
         assert len(im(da, run, df, mode="ATE", max_panels=4)) == 3   # 3 points < 4 -> one each
         assert len(im(da, run, df, mode="ATE", max_panels=3)) == 1   # 3 points >= 3 -> averaged
 
-    def test_no_output_dir_or_no_plotname_saves_nothing(self, da, run, tmp_path):
-        im(da, replace(run, output_dir=None), counted_state_df(COUNTS), mode="ATE")
-        im(da, replace(run, plotname=None), counted_state_df(COUNTS), mode="ATE")
-        assert list(tmp_path.iterdir()) == []
 
 
 class TestAmocTimingConfig:
@@ -809,11 +893,9 @@ class TestNetworkEffects:
         assert sankey.data[0].node.label[0] == "AMOC stable when WAIS stable (Y_0=0)"
         assert sankey.layout.title.text == "Intervention transition structure"
 
-    def test_saves_pdf_and_png(self, network_result):
+    def test_does_not_write_files_by_itself(self, network_result):
         _, _, out = network_result
-        assert sorted(p.name for p in out.iterdir()) == [
-            "transfer_matrix,test.pdf", "transfer_matrix,test.png"]
-
+        assert list(out.iterdir()) == []
     def test_custom_sankey_transition_and_strength(self, da, net_df, run):
         cfg = da.NetworkEffectsConfig(
             sankey_transition=da.NetworkTransition("GIS", "AMOC"), sankey_strength=0.0)
@@ -826,28 +908,21 @@ class TestNetworkEffects:
         fig, _ = da.network_effects(net_df, run, cfg)
         assert len(fig.axes) == 2
 
-    def test_no_output_dir_writes_nothing(self, da, net_df, run, tmp_path, monkeypatch):
+    def test_never_writes_files(self, da, net_df, run, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)
-        da.network_effects(net_df, replace(run, output_dir=None))
+        da.network_effects(net_df, run)
         assert list(tmp_path.iterdir()) == []
-
-    def test_quirk_plotname_none_ends_up_in_filename(self, da, net_df, run, tmp_path):
-        # QUIRK: plotname=None is formatted into the file name
-        da.network_effects(net_df, replace(run, plotname=None))
-        assert (tmp_path / "transfer_matrix,None.pdf").is_file()
-
-    def test_output_dir_is_created(self, da, net_df, run, tmp_path):
-        da.network_effects(net_df, replace(run, output_dir=tmp_path / "a" / "b", plotname="x"))
-        assert (tmp_path / "a" / "b" / "transfer_matrix,x.png").is_file()
-
-    def test_show_flag_shows_both_figures(self, da, net_df, run, monkeypatch, no_show):
+    def test_plotname_none_is_omitted_from_the_filename(self, da, net_df, run, tmp_path):
+        # Was a QUIRK ("transfer_matrix,None.pdf"); fixed by save_figure.
+        fig, _ = da.network_effects(net_df, replace(run, plotname=None))
+        da.save_figure(fig, replace(run, plotname=None), "transfer_matrix")
+        assert (tmp_path / "transfer_matrix.pdf").is_file()
+        assert not list(tmp_path.glob("*None*"))
+    def test_never_shows_by_itself(self, da, net_df, run, monkeypatch, no_show):
         sankey_calls = []
         monkeypatch.setattr(go.Figure, "show", lambda self, *a, **k: sankey_calls.append(1))
-        da.network_effects(net_df, run)
-        assert no_show == [] and sankey_calls == []
         da.network_effects(net_df, replace(run, show=True))
-        assert no_show == [1] and sankey_calls == [1]
-
+        assert no_show == [] and sankey_calls == []
     def test_missing_combination_raises_keyerror(self, da, net_df, run):
         cfg = da.NetworkEffectsConfig(combinations=(da.NetworkTransition("GIS", "Amazonas"),))
         with pytest.raises(KeyError):
@@ -893,6 +968,254 @@ class TestNetworkEffects:
         assert not hasattr(cfg, "output_dir") and not hasattr(cfg, "plotname")
         assert cfg.exclude_components == ("NINO",)
         assert cfg.sankey_strength is None
+
+
+class TestCleanTicks:
+    @pytest.mark.parametrize("vmin, vmax, target, expected", [
+        (-0.4, 1.4, 3, [-0.4, -0.0, 0.5, 1.0, 1.4]),
+        (0, 1, 3, [0.0, 0.25, 0.5, 0.75, 1.0]),
+        (-0.03, 0.9, 3, [-0.03, 0.25, 0.5, 0.75, 0.9]),
+        (-100, 250, 3, [-100.0, 0.0, 100.0, 200.0, 250.0]),
+        (-0.2, 0.2, 3, [-0.2, -0.1, 0.0, 0.1, 0.2]),
+        (3, 3.0000001, 3, [3.0]),
+    ])
+    def test_typical_ranges_are_unchanged(self, da, vmin, vmax, target, expected):
+        assert da.calculate_clean_ticks(vmin, vmax, target).tolist() == expected
+
+    def test_non_finite_bounds_give_no_ticks(self, da):
+        assert da.calculate_clean_ticks(np.nan, 1.0).size == 0
+
+    @pytest.mark.parametrize("vmin, vmax", [(-29824266.9, 22781337.0), (0, 1e12), (-5e4, 5e4)])
+    def test_huge_ranges_are_capped(self, da, vmin, vmax):
+        # Was a QUIRK: -3e7..2e7 produced 526,058 ticks.
+        ticks = da.calculate_clean_ticks(vmin, vmax, 3)
+        assert len(ticks) <= 24
+        assert ticks[0] == vmin and ticks[-1] == vmax and (np.diff(ticks) > 0).all()
+
+    def test_max_ticks_is_adjustable(self, da):
+        assert len(da.calculate_clean_ticks(0, 1000, 3, max_ticks=5)) <= 8
+
+
+@pytest.mark.parametrize("n_cells, n_ticks, expected", [
+    (5, 4, [0, 1, 3, 4]), (4, 5, [0, 1, 2, 3]), (2, 4, [0, 1]), (1, 4, [0]), (25, 4, [0, 8, 16, 24]),
+])
+def test_spread_ticks(da, n_cells, n_ticks, expected):
+    assert list(da._spread_ticks(n_cells, n_ticks)) == expected
+
+
+class TestStatePlotTimeColumn:
+    def test_value_and_standard_error_come_from_the_same_named_column(self, da, run):
+        # Was a QUIRK: the value was read from the FIRST column but the standard error from f"{time}_se".
+        noise = probabilistic_state_df(lambda c, s: 0.5, seed=5)
+        driven = probabilistic_state_df(_drive_amoc, seed=0)
+        frame = pd.DataFrame({TIME: noise[TIME], 1234: driven[TIME]})     # driven column is NOT first
+        _, axes = da.state_plot(frame, replace(run, time=1234))
+        assert 0.45 < np.nanmean(_panel(axes, 3)) < 0.75
+        _, axes = da.state_plot(frame, run)                                  # default time 50000: noise
+        assert abs(np.nanmean(_panel(axes, 3))) < 0.15
+
+
+class TestStatePlotValue:
+    def test_default_is_impact_and_unknown_values_are_rejected(self, da):
+        assert da.StatePlotConfig().plot_value == "impact"
+        with pytest.raises(ValueError, match="plot_value"):
+            da.StatePlotConfig(plot_value="zscore")
+
+    def test_impact_equals_the_treated_minus_baseline_probability(self, da, run):
+        # exact grid, 10 samples: AMOC tips in 7 (strength 1) vs 2 (strength 0) -> impact exactly 0.5
+        df = deterministic_grid_df({("AMOC", 1.0): 7, ("AMOC", 0.0): 2})
+        _, axes = da.state_plot(df, run)
+        np.testing.assert_allclose(_panel(axes, 3), 0.5)       # AMOC
+        np.testing.assert_allclose(_panel(axes, 4), 0.0)       # Amazonas never tips
+        np.testing.assert_allclose(_panel(axes, 0), 0.5)       # total: only AMOC contributes
+
+    def test_impact_sums_over_components_in_the_total(self, da, run):
+        df = deterministic_grid_df({("AMOC", 1.0): 7, ("AMOC", 0.0): 2, ("WAIS", 1.0): 10, ("WAIS", 0.0): 6})
+        _, axes = da.state_plot(df, run)
+        np.testing.assert_allclose(_panel(axes, 0), 0.5 + 0.4)
+
+    def test_z_score_and_impact_have_the_same_sign(self, da, run):
+        df = probabilistic_state_df(_drive_amoc, n_lhc=20)
+        _, imp = da.state_plot(df, run)
+        _, z = da.state_plot(df, run, da.StatePlotConfig(plot_value="z_score"))
+        a, b = _panel(imp, 3), _panel(z, 3)
+        both = np.isfinite(a) & np.isfinite(b) & (a != 0)
+        assert (np.sign(a[both]) == np.sign(b[both])).all()
+        assert np.nanmax(np.abs(b)) > 1 >= np.nanmax(np.abs(a))
+
+    @pytest.mark.parametrize("plot_value, prefix", [("impact", "Impact on"), ("z_score", "z-score of impact on")])
+    def test_colorbar_labels_follow_the_plotted_value(self, da, run, plot_value, prefix):
+        df = probabilistic_state_df(_drive_amoc, n_lhc=5)
+        fig, _ = da.state_plot(df, run, da.StatePlotConfig(plot_value=plot_value))
+        labels = [ax.get_ylabel() for ax in fig.axes[6:]]
+        assert labels == [f"{prefix} total", f"{prefix} element"]
+
+    def test_random_overshoot_default_plots_impact(self, da, run, monkeypatch):
+        monkeypatch.setattr(da, "calculate_clean_ticks", lambda a, b, n=5: np.array([a, b]))
+        df = random_overshoot_state_df(_drive_amoc, n_points=2000)
+        _, axes = da.state_plot(df, run, da.StatePlotConfig(resample=da.ResampleConfig()))
+        amoc = _panel(axes, 3)
+        assert 0.3 < np.nanmean(amoc) < 0.9 and np.nanmax(np.abs(amoc)) <= 1.0 + 1e-9
+
+
+@pytest.fixture
+def fake_overshoot_module(monkeypatch):
+    """Stand-in for the sibling overshoot_characterisation.py (records how it is called)."""
+    import types
+    calls = {}
+    module = types.ModuleType("overshoot_characterisation")
+
+    def fit_parameters(n, **kwargs):
+        calls["fit"] = (n, kwargs)
+        return {"scale": 1.0}
+
+    module.fit_parameters = fit_parameters
+    module.overshoot_trajectory = lambda t, f, scale=1.0: 4.0 * np.exp(-(((np.asarray(t) - 150) / 120) ** 2))
+    monkeypatch.setitem(sys.modules, "overshoot_characterisation", module)
+    return calls
+
+
+class TestOvershootInset:
+    @staticmethod
+    def indicator(ax):
+        from matplotlib.inset import InsetIndicator
+        found = [c for c in ax.get_children() if isinstance(c, InsetIndicator)]
+        return found[0] if found else None
+
+    def test_default_draws_no_inset_and_needs_no_module(self, da, run, monkeypatch):
+        monkeypatch.setitem(sys.modules, "overshoot_characterisation", None)   # import would fail
+        _, axes = da.state_plot(probabilistic_state_df(_drive_amoc, n_lhc=3), run)
+        assert axes[-1].child_axes == [] and self.indicator(axes[-1]) is None
+
+    def test_inset_is_drawn_in_the_last_panel_only(self, da, run, fake_overshoot_module):
+        cfg = da.StatePlotConfig(overshoot_inset=da.OvershootIllustration())
+        _, axes = da.state_plot(probabilistic_state_df(_drive_amoc, n_lhc=3), run, cfg)
+        assert len(axes[-1].child_axes) == 1 and all(ax.child_axes == [] for ax in axes[:-1])
+        assert axes[-1].child_axes[0].get_title() == "Overshoot"
+
+    def test_default_illustration_highlights_the_original_cell(self, da, run, fake_overshoot_module):
+        # T_peak=4 (row 2), t_conv=300 (column 2) -> the cell that used to be hardcoded as (1.5, 1.5, 1, 1)
+        cfg = da.StatePlotConfig(overshoot_inset=da.OvershootIllustration())
+        _, axes = da.state_plot(probabilistic_state_df(_drive_amoc, n_lhc=3), run, cfg)
+        rect = self.indicator(axes[-1]).rectangle
+        assert (rect.get_x(), rect.get_y(), rect.get_width(), rect.get_height()) == (1.5, 1.5, 1.0, 1.0)
+
+    def test_illustration_values_move_the_highlight_and_reach_the_schematic(self, da, run, fake_overshoot_module):
+        ill = da.OvershootIllustration(T_lim=2.0, T_peak=5.0, t_conv=500.0)
+        _, axes = da.state_plot(probabilistic_state_df(_drive_amoc, n_lhc=3), run,
+                                da.StatePlotConfig(overshoot_inset=ill))
+        rect = self.indicator(axes[-1]).rectangle
+        assert (rect.get_x(), rect.get_y()) == (3.5, 2.5)        # column 4 (t_conv 500), row 3 (T_peak 5)
+        assert fake_overshoot_module["fit"] == (1, {"T_lim": 2.0, "t_conv": 500.0, "T_max": 5.0})
+
+    def test_nearest_cell_is_used_on_a_resampled_grid(self, da, run, fake_overshoot_module, monkeypatch):
+        monkeypatch.setattr(da, "calculate_clean_ticks", lambda a, b, n=5: np.array([a, b]))
+        cfg = da.StatePlotConfig(resample=da.ResampleConfig(), overshoot_inset=da.OvershootIllustration())
+        _, axes = da.state_plot(random_overshoot_state_df(_drive_amoc, n_points=1500), run, cfg)
+        rect = self.indicator(axes[-1]).rectangle
+        # T_peak 4.0 -> row 8 of arange(2, 6.1, 0.25); t_conv 300 -> nearest of 100 + 37.5 k is k=5 (287.5)
+        assert (rect.get_x() + 0.5, rect.get_y() + 0.5) == (5, 8)
+
+    def test_illustration_outside_the_grid_fails_before_drawing(self, da, run, fake_overshoot_module):
+        cfg = da.StatePlotConfig(overshoot_inset=da.OvershootIllustration(t_conv=5000.0))
+        with pytest.raises(ValueError, match="t_conv=5000.0 lies outside"):
+            da.state_plot(probabilistic_state_df(_drive_amoc, n_lhc=3), run, cfg)
+
+    def test_missing_overshoot_module_raises_import_error(self, da, run, monkeypatch):
+        monkeypatch.setitem(sys.modules, "overshoot_characterisation", None)
+        cfg = da.StatePlotConfig(overshoot_inset=da.OvershootIllustration())
+        with pytest.raises(ImportError):
+            da.state_plot(probabilistic_state_df(_drive_amoc, n_lhc=3), run, cfg)
+
+
+# =========================================================================== #
+# save_figure / save_results / show_results
+# =========================================================================== #
+def _tiny_fig():
+    fig, ax = plt.subplots()
+    ax.plot([0, 1])
+    return fig
+
+
+class TestSaveFigure:
+    def test_writes_every_format_named_stem_comma_plotname(self, da, run, tmp_path):
+        paths = da.save_figure(_tiny_fig(), run, "stem")
+        assert [p.name for p in paths] == ["stem,HL.pdf", "stem,HL.png"]
+        assert all(p.is_file() and p.parent == tmp_path for p in paths)
+
+    def test_suffix_is_appended(self, da, run):
+        assert [p.name for p in da.save_figure(_tiny_fig(), run, "stem", suffix=2)] == ["stem,HL,2.pdf", "stem,HL,2.png"]
+
+    @pytest.mark.parametrize("plotname", [None, ""])
+    def test_empty_plotname_is_left_out(self, da, run, plotname):
+        paths = da.save_figure(_tiny_fig(), replace(run, plotname=plotname), "stem", suffix="a")
+        assert [p.name for p in paths] == ["stem,a.pdf", "stem,a.png"]
+
+    def test_formats_come_from_run_settings(self, da, run):
+        paths = da.save_figure(_tiny_fig(), replace(run, formats=("svg",)), "stem")
+        assert [p.name for p in paths] == ["stem,HL.svg"]
+
+    def test_output_dir_none_writes_nothing(self, da, run, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        assert da.save_figure(_tiny_fig(), replace(run, output_dir=None), "stem") == []
+        assert list(tmp_path.iterdir()) == []
+
+    def test_creates_missing_directories(self, da, run, tmp_path):
+        paths = da.save_figure(_tiny_fig(), replace(run, output_dir=tmp_path / "a" / "b"), "stem")
+        assert all(p.is_file() for p in paths)
+
+    def test_plotly_figures_are_saved_as_html(self, da, run, tmp_path):
+        paths = da.save_figure(go.Figure(go.Sankey(node=dict(label=["a", "b"]), link=dict(source=[0], target=[1], value=[1]))),
+                               run, "sankey")
+        assert [p.name for p in paths] == ["sankey,HL.html"]
+        assert "plotly" in paths[0].read_text()
+
+
+class TestSaveResults:
+    def test_state_plot(self, da, run):
+        fig, axes = da.state_plot(probabilistic_state_df(_drive_amoc, n_lhc=3), run)
+        paths = da.save_results({"state_plot": (fig, axes)}, run)
+        assert [p.name for p in paths] == ["state_plot,HL.pdf", "state_plot,HL.png"]
+
+    def test_single_intervention_matrix_uses_the_mode_as_stem(self, da, run):
+        figs = im(da, run, counted_state_df(COUNTS), mode="ATE")
+        paths = da.save_results({"intervention_matrix": figs}, run, da.InfluenceMatrixConfig(mode="ATE"))
+        assert [p.name for p in paths] == ["ATE,HL.pdf", "ATE,HL.png"]
+
+    def test_intervention_matrix_defaults_to_pf(self, da, run):
+        figs = im(da, run, counted_state_df(COUNTS))
+        assert [p.name for p in da.save_results({"intervention_matrix": figs}, run)][0] == "PF,HL.pdf"
+
+    def test_network_effects_saves_figure_and_sankey(self, da, run, net_df):
+        result = da.network_effects(net_df, run)
+        paths = da.save_results({"network_effects": result}, run)
+        assert [p.name for p in paths] == ["transfer_matrix,HL.pdf", "transfer_matrix,HL.png", "sankey,HL.html"]
+
+    def test_nothing_is_saved_without_output_dir(self, da, run, net_df):
+        result = da.network_effects(net_df, run)
+        assert da.save_results({"network_effects": result}, replace(run, output_dir=None)) == []
+
+    def test_run_analyses_then_save_results_end_to_end(self, da, run, tmp_path):
+        df = counted_state_df(COUNTS)
+        results = da.run_analyses(df, run, ("intervention_matrix",), influence_cfg=da.InfluenceMatrixConfig(mode="ATE"))
+        da.save_results(results, run, da.InfluenceMatrixConfig(mode="ATE"))
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["ATE,HL.pdf", "ATE,HL.png"]
+
+
+class TestShowResults:
+    def test_shows_matplotlib_and_sankey_figures(self, da, no_show, monkeypatch):
+        calls = []
+
+        class FakeSankey:
+            def show(self):
+                calls.append("sankey")
+
+        da.show_results({"network_effects": (object(), FakeSankey())})
+        assert no_show == [1] and calls == ["sankey"]
+
+    def test_without_network_effects_only_matplotlib(self, da, no_show):
+        da.show_results({"state_plot": (object(), [])})
+        assert no_show == [1]
 
 
 # =========================================================================== #
@@ -960,10 +1283,13 @@ class TestMain:
         rec = {"style": 0, "loads": [], "run": None}
         monkeypatch.setattr(da, "apply_paper_style", lambda *a, **k: rec.__setitem__("style", rec["style"] + 1))
         monkeypatch.setattr(da, "load_longform_df", lambda path: rec["loads"].append(Path(path)) or "STATE_DF")
-        monkeypatch.setattr(da, "run_analyses", lambda *args: rec.__setitem__("run", args))
         return rec
 
-    def test_main_applies_style_loads_data_and_dispatches(self, da, recorded):
+    def test_main_applies_style_loads_data_dispatches_saves_and_shows(self, da, recorded, monkeypatch):
+        recorded["saved"], recorded["shown"] = [], []
+        monkeypatch.setattr(da, "run_analyses", lambda *args: recorded.__setitem__("run", args) or {"r": 1})
+        monkeypatch.setattr(da, "save_results", lambda *a: recorded["saved"].append(a))
+        monkeypatch.setattr(da, "show_results", lambda r: recorded["shown"].append(r))
         da.main()
         assert recorded["style"] == 1
         assert [p.name for p in recorded["loads"]] == ["dataframe.csv"]   # timing data only loaded when needed
@@ -974,3 +1300,5 @@ class TestMain:
         assert sp_cfg.resample is not None            # same as the former random_overshoot=True
         assert im_cfg.mode == "ATE" and im_cfg.amoc_timing is None
         assert isinstance(ne_cfg, da.NetworkEffectsConfig)
+        assert recorded["saved"] == [({"r": 1}, run, im_cfg)]      # saving is main's job now
+        assert recorded["shown"] == [{"r": 1}]
