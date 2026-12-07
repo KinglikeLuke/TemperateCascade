@@ -120,10 +120,21 @@ def earth_network(e_p: dict, temp, strength, kk0, kk1, kk2):
                                                       pf_to_interaction(e_p, f'pf_{cause}_to_{effect}'), x_0=-1))
     return net, node_dict
 
+def _memoize_last(fn):
+    last_t, last_v = None, None
+    def wrapped(t):
+        nonlocal last_t, last_v
+        if t != last_t:
+            last_v, last_t = fn(t), t
+        return last_v
+    return wrapped
+
 def earth_elements(e_p: dict, temp) -> tuple[tipping_network, dict[Any, Any], dict[str, t_cusp]]:
     net = tipping_network()
     if isinstance(temp, Real):
         temp = lambda t, tem=temp: tem
+    else:
+        temp = _memoize_last(temp)
     nodes = {}
     for t_e in ["GIS", "AMOC", "WAIS", "Amazonas", "REEF", "WAM"]:
         # Fucking lambda only saves the reference to t_e, which would then take the last value of t_e, "WAM", for
