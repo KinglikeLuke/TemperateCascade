@@ -51,6 +51,10 @@ class tipping_element:
     def tip_state(self):
         return lambda x : 0
 
+    def cusp_coefficients(self):
+        """(a, b, c) if dx/dt = a x^3 + b x + c(t), else None (python fallback)."""
+        return None
+
 
 
 class cusp(tipping_element):
@@ -75,6 +79,10 @@ class cusp(tipping_element):
 
     def tip_state(self):
         return lambda x : x > 0
+
+    def cusp_coefficients(self):
+        p = self._par
+        return p['a'], p['b'], p['c']
     
 class t_cusp(cusp):
     """cusp element with dynamic temperature curve
