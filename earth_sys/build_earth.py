@@ -1,5 +1,5 @@
 # Add modules directory to path
-import sys
+import sys, os
 from typing import Any
 from numbers import Real
 import copy
@@ -32,18 +32,37 @@ Here the Earth system network is defined after Kriegler et al., 2009
     # return params
 global calibration_df
 COMPONENTS = ["GIS", "AMOC", "WAIS", "Amazonas", "REEF", "AWSI", "PERM", "WAM", "NINO"]
+_CALIBRATION_PATH = r"C:\Users\lukas\Documents\PhD\Paper 1\TemperateCascade\calibrations\interaction_calibration.csv"
+
+
+def _load_calibration(path=_CALIBRATION_PATH):
+    """Read the calibration CSV once and return {interaction_name: (pf, interaction_fac)} as numpy arrays."""
+    df = pd.read_csv(path, header=[0, 1], index_col=0)
+    table = {}
+    for key in df.columns.get_level_values(0).unique():
+        sub = df[key][["pf", "interaction_fac"]].dropna()
+        # np.interp requires increasing xp; sort once here instead of relying on file order
+        order = np.argsort(sub["pf"].to_numpy())
+        table[key] = (
+            sub["pf"].to_numpy(dtype=float)[order],
+            sub["interaction_fac"].to_numpy(dtype=float)[order],
+        )
+    return table
+
+
+_CALIBRATION = _load_calibration()
+
 
 def pf_to_interaction(earth_params, name):
-    """Taken from the calibration curve
+    """Interpolate the interaction factor from the calibration curve.
 
     Args:
-        pf (_type_): _description_
-        negative_influence (_type_): _description_
-        positive_influence (_type_): _description_
+        earth_params: dict containing the pf value under key `name`
+        name: e.g. 'pf_WAIS_to_AMOC'; the calibration column is name[3:]
     """
-    columns = calibration_df[name[3:]].dropna()
+    pf, fac = _CALIBRATION[name[3:]]
+    return np.interp(earth_params[name], pf, fac)
 
-    return np.interp(earth_params[name], columns["pf"], columns["interaction_fac"])
 
 def intervene_in_network(net, intervention_element, intervention_state, node_dict):
     """
@@ -83,8 +102,6 @@ def earth_network(e_p: dict, temp, strength, kk0, kk1, kk2):
     """
     # set up network
     net, node_dict, nodes = earth_elements(e_p, temp)
-    global calibration_df
-    calibration_df = pd.read_csv(r"calibrations\interaction_calibration.csv", header=[0, 1], index_col=0)
 
     interactions = [(key.split("_")[1], key.split("_")[3]) for key in e_p.keys() if key.startswith("pf")]
     # I should have dones this a long time ago
