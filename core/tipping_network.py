@@ -48,12 +48,13 @@ class tipping_network(DiGraph):
                 derivative_couplings[to_id, from_id] = coupling.strength
         return derivative_couplings
 
-    def _apply_derivative_couplings(self, rhs):
-        derivative_couplings = self._derivative_coupling_matrix()
-        if not derivative_couplings.any():
-            return rhs
-        lhs = np.eye(self.number_of_nodes()) - derivative_couplings
-        return np.linalg.solve(lhs, rhs)
+    def _apply_derivative_couplings(self, f):
+        for from_id, to_id, edge_data in self.edges(data=True):
+            coupling = edge_data['data']
+
+            if isinstance(coupling, cusp_derivative_coupling):
+                f[to_id] += coupling.strength * f[from_id]
+        return f
 
     def f( self, t, x):
         f = np.zeros( self.number_of_nodes() )
@@ -68,6 +69,7 @@ class tipping_network(DiGraph):
                 continue
             lmd = edge[2]['lambda_f']
             f[to_id] += lmd.__call__( t, x[from_id], x[to_id])
+
         return self._apply_derivative_couplings(f)
 
     def jac(self, t, x):
