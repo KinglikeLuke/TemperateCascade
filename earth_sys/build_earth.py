@@ -121,6 +121,20 @@ def earth_network(e_p: dict, temp, strength, kk0, kk1, kk2):
     return net, node_dict
 
 def _memoize_last(fn):
+    """
+    Wrap a temperature function so that repeated calls with the same t reuse the last result.
+
+    Every tipping element calls its own c(t), and each of those calls evaluates the
+    temperature function at the same t. Caching only the most recent (t, value)
+    pair avoids those redundant evaluations.
+
+    Args:
+        fn: temperature function, callable t -> temperature. Must be deterministic.
+
+    Returns:
+        A callable t -> temperature that recomputes only when t differs from the
+        previous call and otherwise returns the cached value.
+    """
     last_t, last_v = None, None
     def wrapped(t):
         nonlocal last_t, last_v
