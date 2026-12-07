@@ -68,34 +68,53 @@ def update_limits():
         json.dump(ELEMENTS, file)
 
 
-def sample_parameters(n_samples=100):
-    """
-    Latin hypercube sampling
-    """
-    names = list(ELEMENTS.keys())
-    limits = np.array(list(ELEMENTS.values()), dtype=float)  # shape (n_dims, 2)
+def _scale(points, names, limits):
     lower, upper = limits[:, 0], limits[:, 1]
-
-    # Which columns are log-uniform
-    is_log = np.array([name.startswith("pf") for name in names])
-
-    # Unit hypercube samples, shape (10_000, n_dims)
-    points = qmc.LatinHypercube(d=len(names)).random(n_samples)
-
-    # Work in log10 space for log columns, linear space for the rest.
-    # The inner np.where keeps non-log bounds (which may be <= 0) out of np.log10.
+    is_log = np.array([n.startswith("pf") for n in names])
     lo = np.where(is_log, np.log10(np.where(is_log, lower, 1.0)), lower)
     hi = np.where(is_log, np.log10(np.where(is_log, upper, 1.0)), upper)
-
-    # Scale every column at once (broadcasts across rows)
     scaled = lo + points * (hi - lo)
-
-    # Exponentiate only the log columns
     scaled[:, is_log] = 10 ** scaled[:, is_log]
+    return scaled
 
-    scaled_df = pd.DataFrame(scaled, columns=names)
 
-    return scaled_df
+def sample_parameters(n_samples=100, mode="lhs", n_base=4096, dummy=True, seed=None):
+    """
+    mode="lhs":    Latin hypercube, n_samples rows (as before).
+    mode="sobol":  Saltelli design for first- and total-order indices.
+                   Rows are ordered [A; B; AB_1; ...; AB_k], each block n_base rows.
+                   Returns (DataFrame, design_info). Do not shuffle or filter the rows.
+    """
+    names = list(ELEMENTS.keys())
+    limits = np.array(list(ELEMENTS.values()), dtype=float)
+    k = len(names)
+
+    if mode == "lhs":
+        points = qmc.LatinHypercube(d=k, seed=seed).random(n_samples)
+        return pd.DataFrame(_scale(points, names, limits), columns=names)
+
+    if mode != "sobol":
+        raise ValueError(mode)
+
+    k_tot = k + int(dummy)                       # dummy is a unit-cube column, never scaled
+    m = int(np.log2(n_base))
+    assert 2**m == n_base, "n_base must be a power of 2"
+    base = qmc.Sobol(d=2 * k_tot, scramble=True, seed=seed).random_base2(m)
+    A, B = base[:, :k_tot], base[:, k_tot:]
+
+    blocks = [A, B]
+    for i in range(k_tot):
+        ABi = A.copy()
+        ABi[:, i] = B[:, i]
+        blocks.append(ABi)
+    unit = np.vstack(blocks)                     # (n_base*(k_tot+2), k_tot)
+
+    scaled = _scale(unit[:, :k], names, limits)  # model parameters only
+    df = pd.DataFrame(scaled, columns=names)
+    if dummy:
+        df["dummy"] = unit[:, k]                 # ignored by the model
+    info = {"n_base": n_base, "k": k_tot, "names": names + (["dummy"] if dummy else [])}
+    return df, info
 
 def average_interaction_strengths(df=None):
     from earth_sys.timing import individual_timescales
@@ -138,8 +157,9 @@ def average_interaction_strengths(df=None):
 # with open(limit_filename, "r") as file:
 #     elements = json.load(file)
 if __name__ == "__main__":
-    s_df = sample_parameters(500)
-    s_df.to_csv("latin_prob.txt", index=False)
+    mode = "sobol"
+    s_df, _ = sample_parameters(500, mode=mode, n_base = 256)
+    s_df.to_csv(f"{mode}_prob.txt", index=False)
     # average_interaction_strengths()
     print("Finish")
 # np.savetxt("latin_prob.txt", array_limits, delimiter=" ")
