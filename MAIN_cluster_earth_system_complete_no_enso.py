@@ -8,7 +8,7 @@ from pathlib import Path
 import cProfile
 from dataclasses import dataclass
 sys.path.append('')
-
+import multiprocessing as mp
 # global imports
 import numpy as np
 import matplotlib.pyplot as plt
@@ -35,7 +35,8 @@ from temp_input.overshoot_trajectory import (
 )
 # TODO ask llm to makes this less ass
 from start_ensemble.latin_probability_distribution import update_limits
-update_limits()
+if mp.current_process().name == "MainProcess":
+    update_limits()
 #measure time
 #start = time.time()
 #############################GLOBAL SWITCHES#########################################
@@ -45,7 +46,7 @@ plus_minus_include = True    # from Kriegler, 2009: Unclear links; if False all 
 DURATION = 50000 #actual real simulation years
 N_STEPS = 1000
 T_0 = 1.0
-TEMPERATURE_TRAJECTORY_KIND = "overshoot" # os.environ.get("TEMPERATURE_TRAJECTORY_KIND", "overshoot").lower()
+TEMPERATURE_TRAJECTORY_KIND = "forcing" # os.environ.get("TEMPERATURE_TRAJECTORY_KIND", "overshoot").lower() # forcing or overshoot
 FORCING_PROJECTION_PATH = r"temp_input\trajectories"#os.environ.get("FORCING_PROJECTION_PATH", r"temp_input\trajectories")
 FORCING_TIME_COLUMN = "timebounds" #os.environ.get("FORCING_TIME_COLUMN") or None
 FORCING_TEMPERATURE_COLUMN = "*" # os.environ.get("FORCING_TEMPERATURE_COLUMN") or None
@@ -63,15 +64,27 @@ with open(limit_filename, "r") as file:
 #temperature input (forced with generated overshoot inputs)
 # temperature_trajs = np.loadtxt(r"temp_input\Tpeak_tconv_values\temp_input_values.txt", skiprows=1) #T_peak T_lim t_conv R mu_0 mu_1
 
+@dataclass(frozen=True)
+class OvershootForcing:
+    """Picklable overshoot trajectory (a lambda can't be sent to worker processes)."""
+    T_0: float
+    mu_0: float
+    mu_1: float
+    T_lim: float
+    R: float
+
+    def __call__(self, t):
+        return overshoot_trajectory(t, self.T_0, self.T_lim, self.R, self.mu_0, self.mu_1)
+
+
 def forcing_function(T_0, mu_0, mu_1, T_lim, R):
-    """Returns the overshoot trajectory for given parameters as a function of t
-    """
-    return lambda t: overshoot_trajectory(t, T_0, T_lim, R, mu_0, mu_1)
+    """Returns the overshoot trajectory for given parameters as a function of t"""
+    return OvershootForcing(T_0, mu_0, mu_1, T_lim, R)
 
 
 COMPONENTS = ["GIS", "AMOC", "WAIS", "Amazonas", "REEF", "AWSI", "PERM", "WAM", "NINO"] # tipping elements need to be gathered at the start
 ########################Declaration of variables from passed values#######################
-input_file = pd.read_csv(r"start_ensemble\latin_prob.txt", delimiter=",")
+input_file = pd.read_csv(r"start_ensemble\sobol_prob.txt", delimiter=",")
 startdate = str(datetime.datetime.now().date())
 #include uncertain "+-" links:
 if plus_minus_include == False:
@@ -144,7 +157,7 @@ def model_strengths(temperature_mode="grid"):
     )
 
 
-def model_interventions(temperature_mode="flat"):
+def model_interventions(temperature_mode="random", experiment_name="interventions"):
     """
     Performs do-interventions on the network with every tipping element,
     once tipped, once untipped, and once at the threshold.
@@ -156,45 +169,87 @@ def model_interventions(temperature_mode="flat"):
             intervention_state=state,
             isolated_intervention=connection_strength == 0,
         )
-        for element, state, connection_strength in itertools.product(COMPONENTS, [-1, 0, 1], [0, 1])
+        for element, state, connection_strength in itertools.product(COMPONENTS[:3], [-1, 1], [1])
     )
     run_model_experiment(
         ExperimentSpec(
-            name="intervention",
+            name=experiment_name,
             temperature_mode=temperature_mode,
             case_index_names=("intervention", "state", "strength"),
             cases=intervention_cases,
         )
     )
 
+def default_n_workers():
+    """N_WORKERS env var > SLURM allocation > local cores minus one."""
+    return (
+        int(os.environ.get("N_WORKERS", 0))
+        or int(os.environ.get("SLURM_CPUS_PER_TASK", 0))
+        or max(1, (os.cpu_count() or 2) - 1)
+    )
 
-def run_model_experiment(spec: ExperimentSpec):
+
+def _iter_tasks(spec: ExperimentSpec, temperature_inputs):
+    """Yields one task per (LHC sample, trajectory, case), in the original order."""
+    for lhc_index, sys_var in enumerate(input_file.iterrows()):
+        base_earth_params = prepare_earth_params(sys_var)
+        if spec.temperature_mode == "random":
+            temperature_inputs = prepare_temperature_inputs(mode=spec.temperature_mode)
+        for temperature_input, case in itertools.product(temperature_inputs, spec.cases):
+            yield lhc_index, base_earth_params, temperature_input, case
+
+
+def _run_case_task(task):
+    """Runs in a worker process: one simulation, returns its result dicts."""
+    lhc_index, base_earth_params, temperature_input, case = task
+    state_output, timing_output = {}, {}
+    run_single_case(lhc_index, temperature_input, case, base_earth_params, state_output, timing_output)
+    return lhc_index, state_output, timing_output
+
+def run_model_experiment(spec: ExperimentSpec, n_workers=None, chunksize=4):
+    n_workers = n_workers or default_n_workers()
+    if DEBUGGING_MODE:
+        n_workers = 1  # worker processes can't be stepped through in a debugger
+
     folder = prepare_folder(spec.name)
     tipping_df, timing_df = empty_result_frames(spec.index_names)
     temperature_inputs = prepare_temperature_inputs(mode=spec.temperature_mode)
+    tasks = _iter_tasks(spec, temperature_inputs)
 
-    for lhc_index, sys_var in enumerate(tqdm(input_file.iterrows(), total=input_file.shape[0])):
-        base_earth_params = prepare_earth_params(sys_var)
-        state_output = {}
-        timing_output = {}
-        if spec.temperature_mode == "random":
-            temperature_inputs = prepare_temperature_inputs(mode=spec.temperature_mode)
+    state_output, timing_output = {}, {}
+    current_lhc = None
+    progress = tqdm(total=input_file.shape[0])
 
-        for temperature_input, case in itertools.product(temperature_inputs, spec.cases):
-            run_single_case(
-                lhc_index,
-                temperature_input,
-                case,
-                base_earth_params,
-                state_output,
-                timing_output,
-            )
-
+    def flush():
+        """Fold the finished LHC sample into the dataframes (same as the old per-sample step)."""
+        nonlocal tipping_df, timing_df, state_output, timing_output
         tipping_df = state_results_to_df(state_output, tipping_df)
         timing_df = timing_results_to_df(timing_output, timing_df)
-        if lhc_index % 20 == 0:
+        state_output, timing_output = {}, {}
+        if current_lhc % 1000 == 0:
             save_progress(folder, tipping_df, timing_df)
+        progress.update(1)
 
+    def consume(results):
+        nonlocal current_lhc
+        for lhc_index, state_part, timing_part in results:
+            if current_lhc is not None and lhc_index != current_lhc:
+                flush()
+            current_lhc = lhc_index
+            state_output.update(state_part)
+            timing_output.update(timing_part)
+
+    if n_workers > 1:
+        with mp.Pool(n_workers) as pool:
+            # imap is ordered, so rows come back exactly as in the serial version
+            consume(pool.imap(_run_case_task, tasks, chunksize=chunksize))
+    else:
+        consume(map(_run_case_task, tasks))
+
+    if current_lhc is not None:
+        flush()
+    progress.close()
+    save_progress(folder, tipping_df, timing_df)
     input_file.to_csv(f"{folder}/tipping_properties.csv")
     print("Finish")
 
@@ -490,5 +545,7 @@ def rename_characteristic(temperature_trajs,):
 
 DEBUGGING_MODE = sys.monitoring.get_tool(sys.monitoring.DEBUGGER_ID) is not None
 if __name__ == "__main__":
-    #cProfile.run("model_interventions()", "new_profile.prof", sort="cumtime")
-    model_strengths("random") # TODO for strength: change T_lim to 0 rounding, up parameters
+    # cProfile.run("model_interventions()", "small_intervention.prof", sort="cumtime")
+    model_interventions("", experiment_name="sobol") # TODO for strength: change T_lim to 0 rounding, up parameters
+# TODO Possible extensions: Sensitivity analysis of ATE result (only for select elements probably)
+# Analyse role of AMOC as mediator by clamping it (?)
