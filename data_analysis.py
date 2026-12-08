@@ -199,7 +199,7 @@ class RunSettings:
     show: bool = True
     # Strength levels. state_plot plots (treated - baseline); intervention_matrix uses the baseline
     # strength only; network_effects shows baseline (left column) and treated (right column).
-    baseline_strength: float = 0.0
+    interaction_strength: float = 0.0
     treated_strength: float = 1.0
     # Overshoot parameters that define one grid point (used by intervention_matrix). With external
     # forcings t_conv has another meaning: use ("T_lim", "T_peak") together with state_df.xs("HL", level="t_conv").
@@ -839,7 +839,7 @@ def state_plot(
 
     for component in state_df.index.get_level_values("component").unique():
         comp = state_df.xs(component, level="component")
-        a, b = comp.xs(run.treated_strength, level="strength"), comp.xs(run.baseline_strength, level="strength")
+        a, b = comp.xs(run.treated_strength, level="strength"), comp.xs(run.interaction_strength, level="strength")
         impact = a[time] - b[time]
         impact_se = np.sqrt(a[f"{time}_se"] ** 2 + b[f"{time}_se"] ** 2)
 
@@ -973,7 +973,7 @@ def network_effects(
     y_top = 0.0
 
     for row_index, transition in enumerate(config.combinations):
-        for col_index, strength in enumerate((run.baseline_strength, run.treated_strength)):
+        for col_index, strength in enumerate((run.interaction_strength, run.treated_strength)):
             ax = axes[row_index, col_index]
             M = transition_matrix(tip_series, transition, strength)
             p_dest, p_prot, p_always = M[0, 1], M[1, 0], M[1, 1]
@@ -1109,7 +1109,7 @@ def intervention_matrix(
 ) -> list[Figure]:
     """Plot the intervention matrix (see InfluenceMatrixConfig and AmocTiming for the options)."""
     cfg = cfg or InfluenceMatrixConfig()
-    strength = run.baseline_strength
+    strength = run.interaction_strength
     excluded = list(cfg.exclude_components)
     state_df = (
         state_df
@@ -1154,7 +1154,7 @@ def save_figure(
     if run.output_dir is None:
         return []
     run.output_dir.mkdir(parents=True, exist_ok=True)
-    name = ",".join(str(part) for part in (stem, run.plotname, suffix) if part is not None and part != "")
+    name = ",".join(str(part) for part in (stem, run.plotname, run.time, suffix) if part is not None and part != "")
     if isinstance(fig, go.Figure):
         path = run.output_dir / f"{name}.html"
         fig.write_html(path, include_plotlyjs="cdn")
@@ -1217,25 +1217,26 @@ def run_analyses(
             results[name] = network_effects(state_df, run, network_cfg)
     return results
 
-
 def main() -> None:
     apply_paper_style()
 
     # ------------------------------------------------------------------ settings
     # Everything you may want to change for a run lives in this block.
     run = RunSettings(
-        folder=Path(r"C:\Users\lukas\Documents\PhD\Paper 1\numerical_data\results\strengths\2026-11-26_1"),
+        folder=Path(r"C:\Users\lukas\Documents\PhD\Paper 1\numerical_data\results\intervention\2026-09-22_temperature_HL_1"),
         output_dir=Path(r"C:\Users\lukas\Documents\PhD\Paper 1\Paper\figures"),
         plotname="HL",
-        time=50_000,
+        time=50000,
         show=True,
+        interaction_strength=1.0
     )
-    analyses = ("state_plot",)          # any of: "state_plot", "intervention_matrix", "network_effects"
+    analyses = ("intervention_matrix",)          # any of: "state_plot", "intervention_matrix", "network_effects"
 
     state_plot_cfg = StatePlotConfig(
         plot_value="impact",                  # or "z_score"
         resample=ResampleConfig(),            # None: data is on a grid
         overshoot_inset=None,                 # OvershootIllustration() draws the schematic inset
+        detail_t_lim=1.0
     )
     influence_cfg = InfluenceMatrixConfig(mode="ATE")
     network_cfg = NetworkEffectsConfig()
