@@ -113,7 +113,17 @@ def sample_parameters(n_samples=100, mode="lhs", n_base=4096, dummy=True, seed=N
     df = pd.DataFrame(scaled, columns=names)
     if dummy:
         df["dummy"] = unit[:, k]                 # ignored by the model
-    info = {"n_base": n_base, "k": k_tot, "names": names + (["dummy"] if dummy else [])}
+    all_names = names + (["dummy"] if dummy else [])
+    info = {
+        "mode": "sobol",
+        "n_base": n_base,
+        "k": k_tot,
+        "k_model": k,
+        "dummy": bool(dummy),
+        "parameter_names": names,
+        "names": all_names,
+        "block_order": ["A", "B", *[f"AB_{name}" for name in all_names]],
+    }
     return df, info
 
 def average_interaction_strengths(df=None):
@@ -158,8 +168,10 @@ def average_interaction_strengths(df=None):
 #     elements = json.load(file)
 if __name__ == "__main__":
     mode = "sobol"
-    s_df, _ = sample_parameters(500, mode=mode, n_base = 256)
+    s_df, info = sample_parameters(500, mode=mode, n_base = 256)
     s_df.to_csv(f"{mode}_prob.txt", index=False)
+    with open(f"{mode}_prob_info.json", "w") as file:
+        json.dump(info, file, indent=2)
     # average_interaction_strengths()
     print("Finish")
 # np.savetxt("latin_prob.txt", array_limits, delimiter=" ")

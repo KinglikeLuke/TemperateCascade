@@ -18,6 +18,7 @@ is ever written outside pytest's tmp_path.
 """
 from __future__ import annotations
 
+import json
 import dataclasses
 import importlib.util
 import sys
@@ -196,6 +197,25 @@ def multi_point_state_df(tpeaks, n_lhc=8, seed=0) -> pd.DataFrame:
     return pd.DataFrame({TIME: rng.choice([-1.0, 1.0], len(idx))}, index=idx)
 
 
+def tiny_sobol_state_df(y=None) -> pd.DataFrame:
+    """Two-parameter Saltelli layout, with two temperatures per lhc."""
+    if y is None:
+        # A=f(p0), B=f(p0), AB_p0=f(B_p0), AB_p1=f(A_p0)
+        y = np.array([0, 0, 1, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 0, 1, 1], dtype=float)
+    rows = []
+    for lhc, value in enumerate(y):
+        for t_peak, tipped in ((2.0, value), (3.0, 0.0)):
+            rows.append(("GIS", 1, "AMOC", 1.0, lhc, 1.0, t_peak, 300.0, 1.0 if tipped else -1.0))
+    df = pd.DataFrame(rows, columns=[*_index_names(True), TIME])
+    return df.set_index(_index_names(True))
+
+
+def tiny_sobol_config(da, path: Path, bootstrap=0):
+    info = {"mode": "sobol", "n_base": 4, "names": ["p0", "p1"], "block_order": ["A", "B", "AB_p0", "AB_p1"]}
+    path.write_text(json.dumps(info))
+    return da.SobolConfig(design_info_file=path, bootstrap=bootstrap)
+
+
 # Used by most intervention_matrix tests (single grid point, exact fractions with n_lhc=10):
 #   GIS  -> AMOC : 0.2 (no tip) -> 0.7 (tip)   ATE +0.5   PF 3.5
 #   WAIS -> AMOC : 0.5          -> 0.5         ATE  0.0   PF 1.0
@@ -223,6 +243,47 @@ def im(da, run, df, *, mode="PF", timing=None, **cfg_kwargs):
     """intervention_matrix with the config built from keyword arguments."""
     cfg = da.InfluenceMatrixConfig(mode=mode, amoc_timing=timing, **cfg_kwargs)
     return da.intervention_matrix(df, run, cfg)
+
+
+# =========================================================================== #
+# sobol_analysis
+# =========================================================================== #
+class TestSobolAnalysis:
+    def test_temperature_is_averaged_before_sobol_blocks_are_estimated(self, da, run, tmp_path):
+        cfg = tiny_sobol_config(da, tmp_path / "sobol_prob_info.json")
+        response = da.sobol_response_table(tiny_sobol_state_df(), run, cfg)
+
+        assert all(level not in response.index.names for level in ("T_lim", "T_peak", "t_conv"))
+        assert response.loc[("GIS", 1, "AMOC", 1.0, 0)] == pytest.approx(0.0)
+        assert response.loc[("GIS", 1, "AMOC", 1.0, 2)] == pytest.approx(0.5)
+
+    def test_identifies_the_driving_parameter(self, da, run, tmp_path):
+        cfg = tiny_sobol_config(da, tmp_path / "sobol_prob_info.json")
+        result = da.sobol_analysis(tiny_sobol_state_df(), run, cfg)
+
+        p0 = result.loc[("GIS", 1, "AMOC", 1.0, "p0")]
+        p1 = result.loc[("GIS", 1, "AMOC", 1.0, "p1")]
+        assert p0["S1"] == pytest.approx(1.0)
+        assert p0["ST"] == pytest.approx(1.0)
+        assert p1["S1"] == pytest.approx(0.0)
+        assert p1["ST"] == pytest.approx(0.0)
+        assert p0["response_mean"] == pytest.approx(0.25)
+
+    def test_missing_lhc_rows_are_rejected(self, da, run, tmp_path):
+        cfg = tiny_sobol_config(da, tmp_path / "sobol_prob_info.json")
+        df = tiny_sobol_state_df().drop(15, level="lhc")
+
+        with pytest.raises(ValueError, match="missing=\\[15\\]"):
+            da.sobol_analysis(df, run, cfg)
+
+    def test_constant_response_returns_nan_indices(self, da, run, tmp_path):
+        cfg = tiny_sobol_config(da, tmp_path / "sobol_prob_info.json")
+        result = da.sobol_analysis(tiny_sobol_state_df(np.zeros(16)), run, cfg)
+        row = result.loc[("GIS", 1, "AMOC", 1.0, "p0")]
+
+        assert np.isnan(row["S1"])
+        assert np.isnan(row["ST"])
+        assert row["response_variance"] == pytest.approx(0.0)
 
 
 # =========================================================================== #
@@ -1225,7 +1286,7 @@ class TestSettings:
     def test_run_settings_defaults(self, da, tmp_path):
         run = da.RunSettings(folder=tmp_path)
         assert (run.output_dir, run.plotname, run.time, run.show) == (None, "HL", 50_000, True)
-        assert (run.baseline_strength, run.treated_strength) == (0.0, 1.0)
+        assert (run.interaction_strength, run.treated_strength) == (0.0, 1.0)
 
     def test_run_settings_are_frozen(self, da, tmp_path):
         with pytest.raises(dataclasses.FrozenInstanceError):

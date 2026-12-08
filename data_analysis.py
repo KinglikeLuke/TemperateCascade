@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Iterable
@@ -163,6 +164,17 @@ class GridPlotConfig:
 @dataclass(frozen=True)
 class InfluenceResult:
     matrix: np.ndarray    # (interventions, components, grid points)
+
+
+@dataclass(frozen=True)
+class SobolConfig:
+    design_info_file: Path = Path("start_ensemble/sobol_prob_info.json")
+    threshold: float = 0.0
+    bootstrap: int = 0
+    seed: int | None = 0
+    average_temperature: bool = True
+    temperature_levels: tuple[str, ...] = OVERSHOOT_PROPERTIES
+    include_total_count: bool = True
 
 
 @dataclass(frozen=True)
@@ -602,6 +614,156 @@ def _with_amoc_timing_signal(state_series: pd.Series, timing: AmocTiming, streng
     adjusted_state = state_series.copy()
     adjusted_state.loc[target_index] = np.where(tipped.to_numpy(), 1, -1)
     return adjusted_state
+
+
+def load_sobol_design_info(path: str | Path) -> dict:
+    with open(path, "r") as file:
+        return json.load(file)
+
+
+def _sobol_parameter_names(design_info: dict) -> list[str]:
+    if "names" in design_info:
+        return list(design_info["names"])
+    if "parameter_names" in design_info:
+        names = list(design_info["parameter_names"])
+        if design_info.get("dummy", False):
+            names.append("dummy")
+        return names
+    raise ValueError("Sobol design info must contain 'names' or 'parameter_names'.")
+
+
+def _sobol_n_base(design_info: dict) -> int:
+    try:
+        return int(design_info["n_base"])
+    except KeyError as exc:
+        raise ValueError("Sobol design info must contain 'n_base'.") from exc
+
+
+def sobol_response_table(
+    state_df: pd.DataFrame,
+    run: RunSettings,
+    cfg: SobolConfig | None = None,
+) -> pd.Series:
+    """Return one response per Sobol row and outcome, averaging temperature levels first."""
+    cfg = cfg or SobolConfig()
+    if run.time not in state_df.columns:
+        raise KeyError(f"Time column {run.time} is not available in state_df.")
+
+    state_series = state_df[run.time]
+    response = state_series.drop("total", level="component", errors="ignore")
+    response = (response > cfg.threshold).astype(float)
+
+    if cfg.include_total_count and "component" in response.index.names:
+        keys = [name for name in response.index.names if name != "component"]
+        total = response.groupby(level=keys).sum()
+        total_frame = total.rename("response").reset_index()
+        total_frame["component"] = "total"
+        total = total_frame.set_index(response.index.names)["response"]
+        response = pd.concat([response, total]).sort_index()
+
+    if "lhc" not in response.index.names:
+        raise ValueError("Sobol analysis requires an 'lhc' index level.")
+
+    temperature_levels = [level for level in cfg.temperature_levels if level in response.index.names]
+    if cfg.average_temperature:
+        group_levels = [level for level in response.index.names if level not in temperature_levels]
+    else:
+        group_levels = list(response.index.names)
+
+    return response.groupby(level=group_levels).mean().sort_index()
+
+
+def _sobol_response_matrix(response: pd.Series, n_rows: int) -> tuple[pd.DataFrame, list[str]]:
+    outcome_levels = [level for level in response.index.names if level != "lhc"]
+    frame = response.rename("response").reset_index()
+    frame["lhc"] = frame["lhc"].astype(int)
+
+    observed = set(frame["lhc"])
+    expected = set(range(n_rows))
+    if observed != expected:
+        missing = sorted(expected - observed)[:10]
+        extra = sorted(observed - expected)[:10]
+        raise ValueError(f"Sobol response lhc rows do not match the design; missing={missing}, extra={extra}.")
+
+    matrix = frame.pivot_table(index=outcome_levels, columns="lhc", values="response", aggfunc="first")
+    matrix = matrix.reindex(columns=range(n_rows))
+    if matrix.isna().any().any():
+        raise ValueError("Sobol response table has missing outcome values after lhc alignment.")
+    return matrix, outcome_levels
+
+
+def _sobol_estimates(
+    y: np.ndarray,
+    n_base: int,
+    n_parameters: int,
+    sample: np.ndarray | slice | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    sample = slice(None) if sample is None else sample
+    a = y[:, :n_base][:, sample]
+    b = y[:, n_base:2 * n_base][:, sample]
+    variance = np.var(np.concatenate([a, b], axis=1), axis=1)
+    mean = np.mean(np.concatenate([a, b], axis=1), axis=1)
+    denominator = np.where(variance > np.finfo(float).eps, variance, np.nan)
+
+    s1 = np.full((y.shape[0], n_parameters), np.nan)
+    st = np.full((y.shape[0], n_parameters), np.nan)
+    for i in range(n_parameters):
+        abi = y[:, (2 + i) * n_base:(3 + i) * n_base][:, sample]
+        s1[:, i] = np.mean(b * (abi - a), axis=1) / denominator
+        st[:, i] = np.mean((a - abi) ** 2, axis=1) / (2 * denominator)
+    return s1, st, mean, variance
+
+
+def sobol_analysis(
+    state_df: pd.DataFrame,
+    run: RunSettings,
+    cfg: SobolConfig | None = None,
+) -> pd.DataFrame:
+    """Compute Sobol first-order and total-order indices from a Saltelli block design."""
+    cfg = cfg or SobolConfig()
+    design_info = load_sobol_design_info(cfg.design_info_file)
+    parameter_names = _sobol_parameter_names(design_info)
+    n_base = _sobol_n_base(design_info)
+    n_parameters = len(parameter_names)
+    n_rows = n_base * (n_parameters + 2)
+
+    response = sobol_response_table(state_df, run, cfg)
+    matrix, outcome_levels = _sobol_response_matrix(response, n_rows)
+    y = matrix.to_numpy(dtype=float)
+
+    s1, st, response_mean, response_variance = _sobol_estimates(y, n_base, n_parameters)
+
+    if cfg.bootstrap:
+        rng = np.random.default_rng(cfg.seed)
+        s1_boot = np.empty((cfg.bootstrap, *s1.shape))
+        st_boot = np.empty((cfg.bootstrap, *st.shape))
+        for b in range(cfg.bootstrap):
+            sample = rng.integers(0, n_base, n_base)
+            s1_boot[b], st_boot[b], _, _ = _sobol_estimates(y, n_base, n_parameters, sample)
+        s1_low, s1_high = np.nanpercentile(s1_boot, [2.5, 97.5], axis=0)
+        st_low, st_high = np.nanpercentile(st_boot, [2.5, 97.5], axis=0)
+    else:
+        s1_low = s1_high = st_low = st_high = np.full_like(s1, np.nan)
+
+    records = []
+    for outcome_pos, outcome in enumerate(matrix.index):
+        outcome_values = outcome if isinstance(outcome, tuple) else (outcome,)
+        base = dict(zip(outcome_levels, outcome_values))
+        for parameter_pos, parameter in enumerate(parameter_names):
+            records.append({
+                **base,
+                "parameter": parameter,
+                "S1": s1[outcome_pos, parameter_pos],
+                "ST": st[outcome_pos, parameter_pos],
+                "S1_ci_low": s1_low[outcome_pos, parameter_pos],
+                "S1_ci_high": s1_high[outcome_pos, parameter_pos],
+                "ST_ci_low": st_low[outcome_pos, parameter_pos],
+                "ST_ci_high": st_high[outcome_pos, parameter_pos],
+                "response_mean": response_mean[outcome_pos],
+                "response_variance": response_variance[outcome_pos],
+            })
+
+    return pd.DataFrame.from_records(records).set_index([*outcome_levels, "parameter"]).sort_index()
 
 
 def overshoot_plot(ax: Axes, illustration: OvershootIllustration = OvershootIllustration()) -> None:
