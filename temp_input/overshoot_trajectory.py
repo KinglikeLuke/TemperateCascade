@@ -3,6 +3,36 @@ from scipy.optimize import root, minimize_scalar
 from matplotlib import pyplot as plt
 import time
 
+class ProjectionForcing:
+    """Picklable interpolated forcing (replaces the nested closure)."""
+
+    def __init__(self, times, temperatures, extrapolation="edge"):
+        times = np.asarray(times, dtype=float)
+        temperatures = np.asarray(temperatures, dtype=float)
+        order = np.argsort(times)
+        self.times, self.temperatures = times[order], temperatures[order]
+        self.extrapolation = extrapolation
+        self._slope_left = (self.temperatures[1] - self.temperatures[0]) / (self.times[1] - self.times[0])
+        self._slope_right = (self.temperatures[-1] - self.temperatures[-2]) / (self.times[-1] - self.times[-2])
+
+    def __call__(self, t):
+        if np.ndim(t) == 0:  # scalar fast path (what the solver uses)
+            tt = float(t)
+            r = float(np.interp(tt, self.times, self.temperatures))
+            if self.extrapolation == "linear":
+                if tt < self.times[0]:
+                    r = self.temperatures[0] + self._slope_left * (tt - self.times[0])
+                elif tt > self.times[-1]:
+                    r = self.temperatures[-1] + self._slope_right * (tt - self.times[-1])
+            return r
+        t = np.asarray(t, dtype=float)
+        r = np.interp(t, self.times, self.temperatures)
+        if self.extrapolation == "linear":
+            r = np.where(t < self.times[0],
+                         self.temperatures[0] + self._slope_left * (t - self.times[0]), r)
+            r = np.where(t > self.times[-1],
+                         self.temperatures[-1] + self._slope_right * (t - self.times[-1]), r)
+        return r
 
 def projection_forcing(times, temperatures, extrapolation="edge"):
     """Return an interpolated temperature forcing from an existing projection."""
@@ -27,29 +57,7 @@ def projection_forcing(times, temperatures, extrapolation="edge"):
     if extrapolation not in {"edge", "linear"}:
         raise ValueError("extrapolation must be 'edge' or 'linear'.")
 
-    def forcing(t):
-        scalar_input = np.isscalar(t)
-        t_array = np.atleast_1d(np.asarray(t, dtype=float))
-        result = np.interp(t_array, times, temperatures)
-
-        if extrapolation == "linear":
-            left = t_array < times[0]
-            right = t_array > times[-1]
-            if np.any(left):
-                slope = (temperatures[1] - temperatures[0]) / (times[1] - times[0])
-                result = np.asarray(result)
-                result[left] = temperatures[0] + slope * (t_array[left] - times[0])
-            if np.any(right):
-                slope = (temperatures[-1] - temperatures[-2]) / (times[-1] - times[-2])
-                result = np.asarray(result)
-                result[right] = temperatures[-1] + slope * (t_array[right] - times[-1])
-
-        if scalar_input:
-            return float(result[0])
-        return result
-
-    return forcing
-
+    return ProjectionForcing(times, temperatures, extrapolation)
 
 def load_projection_forcing(
     path,
