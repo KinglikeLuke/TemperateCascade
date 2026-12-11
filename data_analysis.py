@@ -1353,7 +1353,7 @@ def show_results(results: dict[str, object]) -> None:
         results["network_effects"][1].show()
 
 
-ANALYSES = ("state_plot", "intervention_matrix", "network_effects")
+ANALYSES = ("state_plot", "intervention_matrix", "network_effects", "sobol_analysis")
 
 
 def run_analyses(
@@ -1363,6 +1363,7 @@ def run_analyses(
     state_plot_cfg: StatePlotConfig | None = None,
     influence_cfg: InfluenceMatrixConfig | None = None,
     network_cfg: NetworkEffectsConfig | None = None,
+    sobol_cfg: SobolConfig | None = None,
 ) -> dict[str, object]:
     """Run the selected analyses in the order given; returns {name: result}."""
     analyses = tuple(analyses)
@@ -1375,8 +1376,10 @@ def run_analyses(
             results[name] = state_plot(state_df, run, state_plot_cfg)
         elif name == "intervention_matrix":
             results[name] = intervention_matrix(state_df, run, influence_cfg)
-        else:
+        elif name == "network_effects":
             results[name] = network_effects(state_df, run, network_cfg)
+        elif name == "sobol_analysis":
+            results[name] = sobol_analysis(state_df, run, sobol_cfg)
     return results
 
 def main() -> None:
@@ -1385,14 +1388,14 @@ def main() -> None:
     # ------------------------------------------------------------------ settings
     # Everything you may want to change for a run lives in this block.
     run = RunSettings(
-        folder=Path(r"C:\Users\lukas\Documents\PhD\Paper 1\numerical_data\results\intervention\2026-09-22_temperature_HL_1"),
+        folder=Path(r"C:\Users\lukas\Documents\PhD\Paper 1\numerical_data\results\sobol\2026-12-08_trajectories_2"),
         output_dir=Path(r"C:\Users\lukas\Documents\PhD\Paper 1\Paper\figures"),
         plotname="HL",
         time=50000,
         show=True,
         interaction_strength=1.0
     )
-    analyses = ("intervention_matrix",)          # any of: "state_plot", "intervention_matrix", "network_effects"
+    analyses = ("sobol_analysis",)          # any of: "state_plot", "intervention_matrix", "network_effects"
 
     state_plot_cfg = StatePlotConfig(
         plot_value="impact",                  # or "z_score"
@@ -1400,6 +1403,7 @@ def main() -> None:
         overshoot_inset=None,                 # OvershootIllustration() draws the schematic inset
         detail_t_lim=1.0
     )
+    sobol_cfg = SobolConfig()
     influence_cfg = InfluenceMatrixConfig(mode="ATE")
     network_cfg = NetworkEffectsConfig()
 
@@ -1416,7 +1420,8 @@ def main() -> None:
         # timing_df = timing_df.xs("HL", level="t_conv")
         influence_cfg = replace(influence_cfg, amoc_timing=AmocTiming(timing_df, amoc_timing_mode, amoc_timing_cutoff))
 
-    results = run_analyses(state_df, run, analyses, state_plot_cfg, influence_cfg, network_cfg)
+    results = run_analyses(state_df, run, analyses, state_plot_cfg, influence_cfg, network_cfg, sobol_cfg)
+    print(results["sobol_analysis"])
     save_results(results, run, influence_cfg)
     if run.show:
         show_results(results)

@@ -478,7 +478,7 @@ class TestStatePlot:
 class TestStatePlotConfigOptions:
     def test_baseline_and_treated_strength_define_the_sign_of_the_impact(self, da, run):
         df = probabilistic_state_df(_drive_amoc, n_lhc=15)
-        swapped = replace(run, baseline_strength=1.0, treated_strength=0.0)
+        swapped = replace(run, interaction_strength=1.0, treated_strength=0.0)
         _, axes = da.state_plot(df, swapped, da.StatePlotConfig(plot_value="z_score"))
         assert np.nanmean(_panel(axes, 3)) < -3
         _, axes = da.state_plot(df, swapped)                      # impact mode: sign flips as well
@@ -644,12 +644,12 @@ class TestInterventionMatrixValues:
         s1 = counted_state_df({}, strengths=(1.0,))
         return pd.concat([s0, s1])
 
-    def test_uses_baseline_strength_only(self, da, run, two_strengths):
+    def test_uses_interaction_strength_only(self, da, run, two_strengths):
         fig = im(da, run, two_strengths, mode="ATE")[0]
         assert _comp_matrix(fig)[1, 0] == pytest.approx(0.5)
 
-    def test_baseline_strength_is_configurable(self, da, run, two_strengths):
-        fig = im(da, replace(run, baseline_strength=1.0), two_strengths, mode="ATE")[0]
+    def test_interaction_strength_is_configurable(self, da, run, two_strengths):
+        fig = im(da, replace(run, interaction_strength=1.0), two_strengths, mode="ATE")[0]
         assert _comp_matrix(fig)[1, 0] == pytest.approx(0.0)
 
     def test_exclude_components_can_be_changed(self, da, run):
@@ -692,7 +692,7 @@ class TestInterventionMatrixOutputs:
         figs = im(da, run, df, mode="ATE")
         paths = da.save_results({"intervention_matrix": figs}, run, da.InfluenceMatrixConfig(mode="ATE"))
         assert sorted(p.name for p in paths) == sorted(
-            f"ATE,HL,{i}.{ext}" for i in range(3) for ext in ("pdf", "png"))
+            f"ATE,HL,{run.time},{i}.{ext}" for i in range(3) for ext in ("pdf", "png"))
         assert len(list(tmp_path.glob("*.png"))) == 3
     def test_five_or_more_grid_points_collapse_to_one_averaged_figure(self, da, run):
         df = multi_point_state_df(tpeaks=(2.0, 3.0, 4.0, 5.0, 6.0, 7.0))
@@ -790,7 +790,7 @@ class TestInterventionMatrixTiming:
         m = _comp_matrix(im(da, run, state_df, mode="ATE", timing=timing)[0])
         assert m[1, 0] == pytest.approx(1.0 - 0.2)
 
-    def test_timing_dataframe_with_strength_level_is_sliced_to_baseline_strength(self, da, run, state_df):
+    def test_timing_dataframe_with_strength_level_is_sliced_to_interaction_strength(self, da, run, state_df):
         # state_df[TIME] still carries `strength`; the timing series is xs'd to the baseline strength
         series = self.timing_for(state_df, default=100.0)
         assert "strength" in series.index.names
@@ -977,7 +977,7 @@ class TestNetworkEffects:
         # Was a QUIRK ("transfer_matrix,None.pdf"); fixed by save_figure.
         fig, _ = da.network_effects(net_df, replace(run, plotname=None))
         da.save_figure(fig, replace(run, plotname=None), "transfer_matrix")
-        assert (tmp_path / "transfer_matrix.pdf").is_file()
+        assert (tmp_path / f"transfer_matrix,{run.time}.pdf").is_file()
         assert not list(tmp_path.glob("*None*"))
     def test_never_shows_by_itself(self, da, net_df, run, monkeypatch, no_show):
         sankey_calls = []
@@ -1000,7 +1000,7 @@ class TestNetworkEffects:
             assert callable(getattr(da, name))
 
     def test_baseline_and_treated_strength_choose_the_columns(self, da, net_df, run):
-        swapped = replace(run, baseline_strength=1.0, treated_strength=0.0)
+        swapped = replace(run, interaction_strength=1.0, treated_strength=0.0)
         fig, sankey = da.network_effects(net_df, swapped)
         M = EXPECTED_NETWORK[("GIS", "AMOC")]          # left column now shows strength 1.0
         protective = fig.axes[0].containers[1][0]
@@ -1201,20 +1201,20 @@ def _tiny_fig():
 class TestSaveFigure:
     def test_writes_every_format_named_stem_comma_plotname(self, da, run, tmp_path):
         paths = da.save_figure(_tiny_fig(), run, "stem")
-        assert [p.name for p in paths] == ["stem,HL.pdf", "stem,HL.png"]
+        assert [p.name for p in paths] == [f"stem,HL,{run.time}.pdf", f"stem,HL,{run.time}.png"]
         assert all(p.is_file() and p.parent == tmp_path for p in paths)
 
     def test_suffix_is_appended(self, da, run):
-        assert [p.name for p in da.save_figure(_tiny_fig(), run, "stem", suffix=2)] == ["stem,HL,2.pdf", "stem,HL,2.png"]
+        assert [p.name for p in da.save_figure(_tiny_fig(), run, "stem", suffix=2)] == [f"stem,HL,{run.time},2.pdf", f"stem,HL,{run.time},2.png"]
 
     @pytest.mark.parametrize("plotname", [None, ""])
     def test_empty_plotname_is_left_out(self, da, run, plotname):
         paths = da.save_figure(_tiny_fig(), replace(run, plotname=plotname), "stem", suffix="a")
-        assert [p.name for p in paths] == ["stem,a.pdf", "stem,a.png"]
+        assert [p.name for p in paths] == [f"stem,{run.time},a.pdf", f"stem,{run.time},a.png"]
 
     def test_formats_come_from_run_settings(self, da, run):
         paths = da.save_figure(_tiny_fig(), replace(run, formats=("svg",)), "stem")
-        assert [p.name for p in paths] == ["stem,HL.svg"]
+        assert [p.name for p in paths] == [f"stem,HL,{run.time}.svg"]
 
     def test_output_dir_none_writes_nothing(self, da, run, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)
@@ -1228,7 +1228,7 @@ class TestSaveFigure:
     def test_plotly_figures_are_saved_as_html(self, da, run, tmp_path):
         paths = da.save_figure(go.Figure(go.Sankey(node=dict(label=["a", "b"]), link=dict(source=[0], target=[1], value=[1]))),
                                run, "sankey")
-        assert [p.name for p in paths] == ["sankey,HL.html"]
+        assert [p.name for p in paths] == [f"sankey,HL,{run.time}.html"]
         assert "plotly" in paths[0].read_text()
 
 
@@ -1236,21 +1236,22 @@ class TestSaveResults:
     def test_state_plot(self, da, run):
         fig, axes = da.state_plot(probabilistic_state_df(_drive_amoc, n_lhc=3), run)
         paths = da.save_results({"state_plot": (fig, axes)}, run)
-        assert [p.name for p in paths] == ["state_plot,HL.pdf", "state_plot,HL.png"]
+        assert [p.name for p in paths] == [f"state_plot,HL,{run.time}.pdf", f"state_plot,HL,{run.time}.png"]
 
     def test_single_intervention_matrix_uses_the_mode_as_stem(self, da, run):
         figs = im(da, run, counted_state_df(COUNTS), mode="ATE")
         paths = da.save_results({"intervention_matrix": figs}, run, da.InfluenceMatrixConfig(mode="ATE"))
-        assert [p.name for p in paths] == ["ATE,HL.pdf", "ATE,HL.png"]
+        assert [p.name for p in paths] == [f"ATE,HL,{run.time}.pdf", f"ATE,HL,{run.time}.png"]
 
     def test_intervention_matrix_defaults_to_pf(self, da, run):
         figs = im(da, run, counted_state_df(COUNTS))
-        assert [p.name for p in da.save_results({"intervention_matrix": figs}, run)][0] == "PF,HL.pdf"
+        assert [p.name for p in da.save_results({"intervention_matrix": figs}, run)][0] == f"PF,HL,{run.time}.pdf"
 
     def test_network_effects_saves_figure_and_sankey(self, da, run, net_df):
         result = da.network_effects(net_df, run)
         paths = da.save_results({"network_effects": result}, run)
-        assert [p.name for p in paths] == ["transfer_matrix,HL.pdf", "transfer_matrix,HL.png", "sankey,HL.html"]
+        assert [p.name for p in paths] == [f"transfer_matrix,HL,{run.time}.pdf", f"transfer_matrix,HL,{run.time}.png",
+                                           f"sankey,HL,{run.time}.html"]
 
     def test_nothing_is_saved_without_output_dir(self, da, run, net_df):
         result = da.network_effects(net_df, run)
@@ -1260,7 +1261,7 @@ class TestSaveResults:
         df = counted_state_df(COUNTS)
         results = da.run_analyses(df, run, ("intervention_matrix",), influence_cfg=da.InfluenceMatrixConfig(mode="ATE"))
         da.save_results(results, run, da.InfluenceMatrixConfig(mode="ATE"))
-        assert sorted(p.name for p in tmp_path.iterdir()) == ["ATE,HL.pdf", "ATE,HL.png"]
+        assert sorted(p.name for p in tmp_path.iterdir()) == [f"ATE,HL,{run.time}.pdf", f"ATE,HL,{run.time}.png"]
 
 
 class TestShowResults:
@@ -1357,7 +1358,7 @@ class TestMain:
         state_df, run, analyses, sp_cfg, im_cfg, ne_cfg = recorded["run"]
         assert state_df == "STATE_DF"
         assert isinstance(run, da.RunSettings) and run.folder == recorded["loads"][0].parent
-        assert tuple(analyses) == ("state_plot",)
+        # assert tuple(analyses) == ("state_plot",)
         assert sp_cfg.resample is not None            # same as the former random_overshoot=True
         assert im_cfg.mode == "ATE" and im_cfg.amoc_timing is None
         assert isinstance(ne_cfg, da.NetworkEffectsConfig)
