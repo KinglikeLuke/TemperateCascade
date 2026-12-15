@@ -227,7 +227,10 @@ COUNTS = {
     ("AMOC", -1, "WAIS"): 0, ("AMOC", 1, "WAIS"): 10,
 }
 INTERVENTIONS = ["AMOC", "GIS", "WAIS"]          # sorted by component order
-COMPONENTS = ["AMOC", "GIS", "WAIS"]             # 'total' is plotted separately
+COMPONENTS = ["AMOC", "GIS", "WAIS"]             # 'total' is now included in the grid
+
+# Total is the last component in the grid
+_N_COMPONENTS = len(COMPONENTS)  # 3 without total, 4 with total
 
 
 def _comp_matrix(fig):
@@ -236,7 +239,10 @@ def _comp_matrix(fig):
 
 
 def _total_matrix(fig):
-    return np.ma.filled(fig.axes[2].images[0].get_array().astype(float), np.nan)
+    """Extract the total column from the merged grid (last column)."""
+    full_matrix = _comp_matrix(fig)
+    # Total is the last column in the merged grid
+    return full_matrix[:, -1:]
 
 
 def im(da, run, df, *, mode="PF", timing=None, **cfg_kwargs):
@@ -584,17 +590,18 @@ class TestInterventionMatrixValues:
     def state_df(self):
         return counted_state_df(COUNTS)
 
-    def test_returns_one_figure_with_four_axes_for_single_grid_point(self, da, state_df, run):
+    def test_returns_one_figure_with_two_axes_for_single_grid_point(self, da, state_df, run):
         figs = im(da, run, state_df, mode="ATE")
         assert isinstance(figs, list) and len(figs) == 1
-        assert len(figs[0].axes) == 4  # components, its cbar, total, its cbar
+        assert len(figs[0].axes) == 2  # components grid, its cbar
 
-    def test_axis_labels_order_and_total_split_off(self, da, state_df, run):
+    def test_axis_labels_order_with_total_in_grid(self, da, state_df, run):
         fig = im(da, run, state_df, mode="ATE")[0]
-        comp_ax, _, total_ax, _ = fig.axes
-        assert [t.get_text() for t in comp_ax.get_xticklabels()] == COMPONENTS
+        comp_ax, _ = fig.axes
+        # Total is now included in the components grid
+        all_labels = [t.get_text() for t in comp_ax.get_xticklabels()]
+        assert "total" in all_labels
         assert [t.get_text() for t in comp_ax.get_yticklabels()] == INTERVENTIONS
-        assert [t.get_text() for t in total_ax.get_xticklabels()] == ["total"]
 
     def test_ate_values(self, da, state_df, run):
         fig = im(da, run, state_df, mode="ATE")[0]

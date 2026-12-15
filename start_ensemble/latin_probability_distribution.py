@@ -78,12 +78,55 @@ def _scale(points, names, limits):
     return scaled
 
 
-def sample_parameters(n_samples=100, mode="lhs", n_base=4096, dummy=True, seed=None):
+def default_groups(names, elements=("GIS", "WAIS", "AMOC"), types=True):
+    """
+    Parameter groups for grouped Sobol indices.
+
+    element_<E>: limits_<E>, <E>_time and every outgoing link pf_<E>_to_* (everything that defines
+                 E as a *source* of influence).
+    all_pf / all_limits / all_time: all parameters of one type.
+    """
+    groups = {}
+    for element in elements:
+        members = [n for n in names
+                   if n == f"limits_{element}" or n == f"{element}_time" or n.startswith(f"pf_{element}_to_")]
+        if members:
+            groups[f"element_{element}"] = members
+    if types:
+        groups["all_pf"] = [n for n in names if n.startswith("pf_")]
+        groups["all_limits"] = [n for n in names if n.startswith("limits_")]
+        groups["all_time"] = [n for n in names if n.endswith("_time")]
+    return groups
+
+
+def _validated_groups(groups, names):
+    if groups is None:
+        return {}
+    if isinstance(groups, str):
+        if groups != "default":
+            raise ValueError("groups must be 'default', None or a dict {group_name: [parameter names]}.")
+        return default_groups(names)
+    groups = {str(g): list(members) for g, members in groups.items()}
+    for group, members in groups.items():
+        if group in names or group == "dummy":
+            raise ValueError(f"Group name '{group}' collides with a parameter name.")
+        unknown = [m for m in members if m not in names]
+        if unknown or not members or len(set(members)) != len(members):
+            raise ValueError(f"Group '{group}' must list unique, known model parameters (bad: {unknown}).")
+    return groups
+
+
+def sample_parameters(n_samples=100, mode="lhs", n_base=4096, dummy=True, seed=None, groups="default"):
     """
     mode="lhs":    Latin hypercube, n_samples rows (as before).
-    mode="sobol":  Saltelli design for first- and total-order indices.
-                   Rows are ordered [A; B; AB_1; ...; AB_k], each block n_base rows.
-                   Returns (DataFrame, design_info). Do not shuffle or filter the rows.
+    mode="sobol":  Saltelli design for first- and total-order indices, optionally with group blocks.
+                   Rows are ordered [A; B; AB_1; ...; AB_k; AB_G1; ...; AB_Gm], each block n_base rows.
+                   AB_i is A with column i taken from B. AB_G is A with all columns of group G taken
+                   from B (exact grouped indices). Returns (DataFrame, design_info).
+                   Do not shuffle or filter the rows.
+
+    groups: "default" (see default_groups), None (no group blocks) or {group_name: [parameter names]}.
+            Every group adds one block, i.e. n_base more rows (= model runs) per group.
     """
     names = list(ELEMENTS.keys())
     limits = np.array(list(ELEMENTS.values()), dtype=float)
@@ -96,7 +139,10 @@ def sample_parameters(n_samples=100, mode="lhs", n_base=4096, dummy=True, seed=N
     if mode != "sobol":
         raise ValueError(mode)
 
+    group_defs = _validated_groups(groups, names)
     k_tot = k + int(dummy)                       # dummy is a unit-cube column, never scaled
+    all_names = names + (["dummy"] if dummy else [])
+    column = {name: i for i, name in enumerate(all_names)}
     m = int(np.log2(n_base))
     assert 2**m == n_base, "n_base must be a power of 2"
     base = qmc.Sobol(d=2 * k_tot, scramble=True, seed=seed).random_base2(m)
@@ -107,22 +153,29 @@ def sample_parameters(n_samples=100, mode="lhs", n_base=4096, dummy=True, seed=N
         ABi = A.copy()
         ABi[:, i] = B[:, i]
         blocks.append(ABi)
-    unit = np.vstack(blocks)                     # (n_base*(k_tot+2), k_tot)
+    for members in group_defs.values():
+        idx = [column[member] for member in members]
+        ABg = A.copy()
+        ABg[:, idx] = B[:, idx]
+        blocks.append(ABg)
+    unit = np.vstack(blocks)                     # (n_base*(k_tot+2+n_groups), k_tot)
 
     scaled = _scale(unit[:, :k], names, limits)  # model parameters only
     df = pd.DataFrame(scaled, columns=names)
     if dummy:
         df["dummy"] = unit[:, k]                 # ignored by the model
-    all_names = names + (["dummy"] if dummy else [])
     info = {
         "mode": "sobol",
         "n_base": n_base,
-        "k": k_tot,
+        "k": k_tot,                              # single-parameter blocks (incl. dummy)
         "k_model": k,
         "dummy": bool(dummy),
         "parameter_names": names,
-        "names": all_names,
-        "block_order": ["A", "B", *[f"AB_{name}" for name in all_names]],
+        "names": all_names,                      # order of the AB_i blocks
+        "groups": group_defs,                    # {group name: member parameters}, order of the AB_G blocks
+        "group_names": list(group_defs),
+        "block_order": ["A", "B", *[f"AB_{n}" for n in all_names], *[f"AB_{g}" for g in group_defs]],
+        "n_rows": n_base * (k_tot + 2 + len(group_defs)),
     }
     return df, info
 
@@ -169,6 +222,7 @@ def average_interaction_strengths(df=None):
 if __name__ == "__main__":
     mode = "sobol"
     s_df, info = sample_parameters(500, mode=mode, n_base = 256)
+    print(f"{len(s_df)} rows: {info['k']} single blocks + {len(info['groups'])} group blocks + A, B")
     s_df.to_csv(f"{mode}_prob.txt", index=False)
     with open(f"{mode}_prob_info.json", "w") as file:
         json.dump(info, file, indent=2)
@@ -234,7 +288,3 @@ if __name__ == "__main__":
 # #plt.show()
 # plt.clf()
 # plt.close()
-
-
-
-

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import warnings
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Iterable
@@ -12,8 +13,9 @@ from matplotlib import colors
 from matplotlib import pyplot as plt
 from matplotlib.axes import Axes
 from matplotlib.figure import Figure
+from matplotlib.lines import Line2D
 from matplotlib.patches import Rectangle
-from matplotlib.ticker import MaxNLocator
+from matplotlib.ticker import MaxNLocator, NullFormatter
 from plotly import graph_objects as go
 
 from scipy.spatial import cKDTree
@@ -166,20 +168,48 @@ class InfluenceResult:
     matrix: np.ndarray    # (interventions, components, grid points)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class SobolConfig:
+    """
+    Sobol analysis of the intervention ensemble (design from latin_probability_distribution.sample_parameters).
+
+    response="effect": Y = tipped(component | source tipped) - tipped(component | source stable), per ensemble
+                       row. Its variance is the variance of the *interaction strength*, so the indices say which
+                       parameters the interaction source -> component is sensitive to.
+    response="state":  Y = tipped indicator itself, one outcome per (source, source state, component).
+    """
     design_info_file: Path = Path("start_ensemble/sobol_prob_info.json")
+    params: pd.DataFrame | Path | str | None = None    # None -> run.folder / "tipping_properties.csv"
+    response: str = "effect"
+    sources: tuple[str, ...] = ("GIS", "WAIS", "AMOC")     # intervened elements that are analysed
+    targets: tuple[str, ...] | None = None                 # None -> every component (and "total")
+    exclude_components: tuple[str, ...] = ()
     threshold: float = 0.0
-    bootstrap: int = 0
-    seed: int | None = 0
+    strength: float | None = None                          # None -> run.interaction_strength
+    horizons: tuple[int, ...] = ()                         # time columns to analyse; () -> run.time
     average_temperature: bool = True
     temperature_levels: tuple[str, ...] = OVERSHOOT_PROPERTIES
+    scenario_level: str | None = "t_conv"                  # level that is kept as scenario split ...
+    split_scenarios: bool = True                           # ... (False: averaged over like the rest)
     include_total_count: bool = True
+    bootstrap: int = 200                                   # 0 -> no CIs; noise floor is then the dummy's ST itself
+    seed: int | None = 0
+    check_design: bool = True                              # verify the Saltelli structure against params
+    # --- plotting ---
+    min_variance: float = 1e-3                             # outcomes with Var(Y) below this are left blank
+    annotate: bool = True                                  # numbers in the matrix cells
+    hide_inert_rows: bool = True                           # matrix: drop interactions with Var(Y) < min_variance everywhere
+    top_k: int = 8                                         # parameters per panel in the ranking figure
+    n_interactions: int = 6                                # panels in ranking figure (largest Var(Y) first)
+    n_curves: int = 3                                      # rows in the response-curve figure
+    n_bins: int = 10                                       # quantile bins of the conditional-mean curves
+    plot_interactions: tuple[tuple[str, str], ...] | None = None   # explicit (source, target) pairs
 
 
 @dataclass(frozen=True)
 class InfluenceMatrixPlotConfig:
     mode: str = "ATE"
+    separate_total: bool = False
 
 
 @dataclass(frozen=True)
@@ -293,6 +323,7 @@ class InfluenceMatrixConfig:
     exclude_components: tuple[str, ...] = ("REEF",)   # dropped as component AND as intervention
     amoc_timing: AmocTiming | None = None
     max_panels: int = 5                           # fewer grid points -> one figure each, else averaged
+    separate_total: bool = False                  # if True, plot total as a separate column; otherwise merge into grid
 
 
 def calculate_clean_ticks(vmin: float, vmax: float, target_ticks: int = 5, max_ticks: int = 20) -> np.ndarray:
@@ -616,6 +647,9 @@ def _with_amoc_timing_signal(state_series: pd.Series, timing: AmocTiming, streng
     return adjusted_state
 
 
+SOBOL_ROW_LEVELS = ("intervention", "state", "component")
+
+
 def load_sobol_design_info(path: str | Path) -> dict:
     with open(path, "r") as file:
         return json.load(file)
@@ -639,53 +673,130 @@ def _sobol_n_base(design_info: dict) -> int:
         raise ValueError("Sobol design info must contain 'n_base'.") from exc
 
 
+def _sobol_groups(design_info: dict, names: list[str]) -> dict[str, list[str]]:
+    """{group name: member parameters} of the AB_G blocks (empty for designs without group blocks)."""
+    groups = {str(g): list(members) for g, members in design_info.get("groups", {}).items()}
+    for group, members in groups.items():
+        unknown = [m for m in members if m not in names]
+        if group in names or unknown:
+            raise ValueError(f"Invalid Sobol group '{group}' (name clash or unknown members {unknown}).")
+    return groups
+
+
+def _load_sobol_params(run: RunSettings, cfg: SobolConfig) -> pd.DataFrame | None:
+    """Sampled parameters per lhc row (None if neither cfg.params nor tipping_properties.csv exists)."""
+    params = cfg.params
+    if params is None:
+        path = run.folder / "tipping_properties.csv"
+        if not path.is_file():
+            return None
+        params = path
+    if isinstance(params, (str, Path)):
+        params = pd.read_csv(params, index_col=0)
+    params = params.copy()
+    params.index.name = "lhc"
+    return params
+
+
+def _check_sobol_design(params: pd.DataFrame, names: list[str], groups: dict[str, list[str]], n_base: int) -> None:
+    """Verify that params really is a Saltelli design [A; B; AB_i...; AB_G...] (catches shuffled or partial runs)."""
+    n_variants = len(names) + len(groups)
+    n_rows = n_base * (n_variants + 2)
+    if len(params) != n_rows:
+        raise ValueError(f"Design has {len(params)} rows, expected {n_rows} = {n_base}*({len(names)}+{len(groups)}+2).")
+    try:
+        values = params.loc[range(n_rows), names].to_numpy(dtype=float)
+    except KeyError as exc:
+        raise ValueError(f"params does not contain lhc rows 0..{n_rows - 1} and all design columns.") from exc
+    blocks = values.reshape(n_variants + 2, n_base, len(names))
+    A, B = blocks[0], blocks[1]
+    column = {name: i for i, name in enumerate(names)}
+    variants = [(name, [name]) for name in names] + list(groups.items())
+    for v, (label, members) in enumerate(variants):
+        idx = [column[m] for m in members]
+        expected = A.copy()
+        expected[:, idx] = B[:, idx]
+        if not np.allclose(blocks[2 + v], expected, rtol=1e-9, atol=0.0):
+            raise ValueError(f"Block AB_{label} is not 'A with {members} taken from B': the design was altered.")
+
+
+def _sobol_average_levels(index_names, cfg: SobolConfig) -> list[str]:
+    """Index levels that are averaged over (temperature), except the scenario level if it is split."""
+    return [level for level in cfg.temperature_levels
+            if level in index_names and not (cfg.split_scenarios and level == cfg.scenario_level)]
+
+
 def sobol_response_table(
     state_df: pd.DataFrame,
     run: RunSettings,
     cfg: SobolConfig | None = None,
+    time: int | None = None,
 ) -> pd.Series:
-    """Return one response per Sobol row and outcome, averaging temperature levels first."""
+    """
+    One response per ensemble row (lhc) and outcome, averaged over the temperature levels.
+
+    "effect": outcome = (intervention, component), Y = tipped(+1) - tipped(-1), in [-1, 1].
+    "state":  outcome = (intervention, state, component), Y = tipped, in [0, 1].
+    The component of the intervention itself is dropped; "total" counts the *other* tipped components
+    (the "total" rows of the raw data are placeholders and are not used).
+    """
     cfg = cfg or SobolConfig()
-    if run.time not in state_df.columns:
-        raise KeyError(f"Time column {run.time} is not available in state_df.")
+    time = run.time if time is None else time
+    if time not in state_df.columns:
+        raise KeyError(f"Time column {time} is not available in state_df.")
+    if cfg.response not in {"effect", "state"}:
+        raise ValueError("SobolConfig.response must be 'effect' or 'state'.")
+    for level in ("lhc", *SOBOL_ROW_LEVELS):
+        if level not in state_df.index.names:
+            raise ValueError(f"Sobol analysis requires a '{level}' index level.")
 
-    state_series = state_df[run.time]
-    response = state_series.drop("total", level="component", errors="ignore")
-    response = (response > cfg.threshold).astype(float)
+    series = state_df[time]
+    series = series[series.index.get_level_values("intervention").isin(cfg.sources)]
+    series = series.drop(labels=["total", *cfg.exclude_components], level="component", errors="ignore")
+    if "strength" in series.index.names:
+        strength = run.interaction_strength if cfg.strength is None else cfg.strength
+        try:
+            series = series.xs(strength, level="strength")
+        except KeyError as exc:
+            raise ValueError(f"No rows with strength={strength}; set RunSettings.interaction_strength "
+                             f"(or SobolConfig.strength) to the strength of the Sobol run.") from exc
+    if series.empty:
+        raise ValueError(f"No rows left for sources {cfg.sources}.")
 
-    if cfg.include_total_count and "component" in response.index.names:
-        keys = [name for name in response.index.names if name != "component"]
-        total = response.groupby(level=keys).sum()
-        total_frame = total.rename("response").reset_index()
-        total_frame["component"] = "total"
-        total = total_frame.set_index(response.index.names)["response"]
-        response = pd.concat([response, total]).sort_index()
+    tip = (series > cfg.threshold).astype(float)
+    is_self = np.asarray(tip.index.get_level_values("component") == tip.index.get_level_values("intervention"))
+    tip = tip[~is_self]
+    if cfg.include_total_count:
+        keys = [name for name in tip.index.names if name != "component"]
+        total = tip.groupby(level=keys).sum()
+        total = pd.concat({"total": total}, names=["component"]).reorder_levels(tip.index.names)
+        tip = pd.concat([tip, total])
+    if cfg.targets is not None:
+        tip = tip[tip.index.get_level_values("component").isin([*cfg.targets, "total"])]
 
-    if "lhc" not in response.index.names:
-        raise ValueError("Sobol analysis requires an 'lhc' index level.")
-
-    temperature_levels = [level for level in cfg.temperature_levels if level in response.index.names]
-    if cfg.average_temperature:
-        group_levels = [level for level in response.index.names if level not in temperature_levels]
+    average = _sobol_average_levels(tip.index.names, cfg) if cfg.average_temperature else []
+    if cfg.response == "effect":
+        wide = tip.unstack("state")
+        states = sorted(wide.columns)
+        if len(states) != 2:
+            raise ValueError(f"Effect response needs exactly two intervention states, found {states}.")
+        response = wide[states[1]] - wide[states[0]]
     else:
-        group_levels = list(response.index.names)
-
-    return response.groupby(level=group_levels).mean().sort_index()
+        response = tip
+    response = response.groupby(level=[n for n in response.index.names if n not in average]).mean()
+    response.name = "response"
+    return response.sort_index()
 
 
 def _sobol_response_matrix(response: pd.Series, n_rows: int) -> tuple[pd.DataFrame, list[str]]:
     outcome_levels = [level for level in response.index.names if level != "lhc"]
-    frame = response.rename("response").reset_index()
-    frame["lhc"] = frame["lhc"].astype(int)
-
-    observed = set(frame["lhc"])
+    matrix = response.unstack("lhc")
+    observed = {int(c) for c in matrix.columns}
     expected = set(range(n_rows))
     if observed != expected:
         missing = sorted(expected - observed)[:10]
         extra = sorted(observed - expected)[:10]
         raise ValueError(f"Sobol response lhc rows do not match the design; missing={missing}, extra={extra}.")
-
-    matrix = frame.pivot_table(index=outcome_levels, columns="lhc", values="response", aggfunc="first")
     matrix = matrix.reindex(columns=range(n_rows))
     if matrix.isna().any().any():
         raise ValueError("Sobol response table has missing outcome values after lhc alignment.")
@@ -695,9 +806,13 @@ def _sobol_response_matrix(response: pd.Series, n_rows: int) -> tuple[pd.DataFra
 def _sobol_estimates(
     y: np.ndarray,
     n_base: int,
-    n_parameters: int,
+    n_variants: int,
     sample: np.ndarray | slice | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Saltelli (2010) first-order and Jansen total-order estimators for every variant block
+    AB_i (single parameter) or AB_G (parameter group), which follow the A and B blocks of y.
+    """
     sample = slice(None) if sample is None else sample
     a = y[:, :n_base][:, sample]
     b = y[:, n_base:2 * n_base][:, sample]
@@ -705,13 +820,74 @@ def _sobol_estimates(
     mean = np.mean(np.concatenate([a, b], axis=1), axis=1)
     denominator = np.where(variance > np.finfo(float).eps, variance, np.nan)
 
-    s1 = np.full((y.shape[0], n_parameters), np.nan)
-    st = np.full((y.shape[0], n_parameters), np.nan)
-    for i in range(n_parameters):
+    s1 = np.full((y.shape[0], n_variants), np.nan)
+    st = np.full((y.shape[0], n_variants), np.nan)
+    for i in range(n_variants):
         abi = y[:, (2 + i) * n_base:(3 + i) * n_base][:, sample]
         s1[:, i] = np.mean(b * (abi - a), axis=1) / denominator
         st[:, i] = np.mean((a - abi) ** 2, axis=1) / (2 * denominator)
     return s1, st, mean, variance
+
+
+def _sobol_table(
+    response: pd.Series,
+    time: int,
+    variants: list[str],
+    group_names: set[str],
+    n_base: int,
+    cfg: SobolConfig,
+) -> pd.DataFrame:
+    n_rows = n_base * (len(variants) + 2)
+    matrix, outcome_levels = _sobol_response_matrix(response, n_rows)
+    y = matrix.to_numpy(dtype=float)
+    s1, st, response_mean, response_variance = _sobol_estimates(y, n_base, len(variants))
+
+    if cfg.bootstrap:
+        rng = np.random.default_rng(cfg.seed)
+        s1_boot = np.empty((cfg.bootstrap, *s1.shape))
+        st_boot = np.empty((cfg.bootstrap, *st.shape))
+        for b in range(cfg.bootstrap):
+            sample = rng.integers(0, n_base, n_base)      # same base rows in A, B and every AB block
+            s1_boot[b], st_boot[b], _, _ = _sobol_estimates(y, n_base, len(variants), sample)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)   # zero-variance outcomes are all-NaN
+            s1_low, s1_high = np.nanpercentile(s1_boot, [2.5, 97.5], axis=0)
+            st_low, st_high = np.nanpercentile(st_boot, [2.5, 97.5], axis=0)
+    else:
+        s1_low = s1_high = st_low = st_high = np.full_like(s1, np.nan)
+
+    # The dummy parameter has ST = 0 by construction: its estimate is the noise floor of every index.
+    if "dummy" in variants:
+        dummy = variants.index("dummy")
+        floor = st_high[:, dummy] if cfg.bootstrap else st[:, dummy]
+        floor = np.where(np.isfinite(floor), np.maximum(floor, 0.0), 0.0)
+    else:
+        floor = np.zeros(y.shape[0])
+    lower = st_low if cfg.bootstrap else st
+    significant = np.isfinite(lower) & (lower > floor[:, None])
+
+    records = []
+    for outcome_pos, outcome in enumerate(matrix.index):
+        outcome_values = outcome if isinstance(outcome, tuple) else (outcome,)
+        base = dict(zip(outcome_levels, outcome_values))
+        for pos, variant in enumerate(variants):
+            records.append({
+                "time": time,
+                **base,
+                "parameter": variant,
+                "kind": "group" if variant in group_names else "parameter",
+                "S1": s1[outcome_pos, pos],
+                "ST": st[outcome_pos, pos],
+                "S1_ci_low": s1_low[outcome_pos, pos],
+                "S1_ci_high": s1_high[outcome_pos, pos],
+                "ST_ci_low": st_low[outcome_pos, pos],
+                "ST_ci_high": st_high[outcome_pos, pos],
+                "noise_floor": floor[outcome_pos],
+                "significant": bool(significant[outcome_pos, pos]),
+                "response_mean": response_mean[outcome_pos],
+                "response_variance": response_variance[outcome_pos],
+            })
+    return pd.DataFrame.from_records(records).set_index(["time", *outcome_levels, "parameter"])
 
 
 def sobol_analysis(
@@ -719,51 +895,34 @@ def sobol_analysis(
     run: RunSettings,
     cfg: SobolConfig | None = None,
 ) -> pd.DataFrame:
-    """Compute Sobol first-order and total-order indices from a Saltelli block design."""
+    """
+    First- and total-order Sobol indices for single parameters and parameter groups.
+
+    Returns one row per (time, [scenario], intervention, [state], component, parameter) with S1, ST, bootstrap
+    CIs, the dummy noise floor, a ``significant`` flag (ST CI above the floor), ``kind`` ("parameter"/"group")
+    and Var(Y). The response tables are kept in ``result.attrs["response"]`` {time: Series} for the plots.
+    """
     cfg = cfg or SobolConfig()
     design_info = load_sobol_design_info(cfg.design_info_file)
-    parameter_names = _sobol_parameter_names(design_info)
+    names = _sobol_parameter_names(design_info)
+    groups = _sobol_groups(design_info, names)
     n_base = _sobol_n_base(design_info)
-    n_parameters = len(parameter_names)
-    n_rows = n_base * (n_parameters + 2)
+    variants = [*names, *groups]
+    n_rows = n_base * (len(variants) + 2)
+    if "n_rows" in design_info and int(design_info["n_rows"]) != n_rows:
+        raise ValueError(f"design info claims {design_info['n_rows']} rows but its blocks imply {n_rows}.")
 
-    response = sobol_response_table(state_df, run, cfg)
-    matrix, outcome_levels = _sobol_response_matrix(response, n_rows)
-    y = matrix.to_numpy(dtype=float)
+    params = _load_sobol_params(run, cfg)
+    if cfg.check_design and params is not None:
+        _check_sobol_design(params, names, groups, n_base)
 
-    s1, st, response_mean, response_variance = _sobol_estimates(y, n_base, n_parameters)
-
-    if cfg.bootstrap:
-        rng = np.random.default_rng(cfg.seed)
-        s1_boot = np.empty((cfg.bootstrap, *s1.shape))
-        st_boot = np.empty((cfg.bootstrap, *st.shape))
-        for b in range(cfg.bootstrap):
-            sample = rng.integers(0, n_base, n_base)
-            s1_boot[b], st_boot[b], _, _ = _sobol_estimates(y, n_base, n_parameters, sample)
-        s1_low, s1_high = np.nanpercentile(s1_boot, [2.5, 97.5], axis=0)
-        st_low, st_high = np.nanpercentile(st_boot, [2.5, 97.5], axis=0)
-    else:
-        s1_low = s1_high = st_low = st_high = np.full_like(s1, np.nan)
-
-    records = []
-    for outcome_pos, outcome in enumerate(matrix.index):
-        outcome_values = outcome if isinstance(outcome, tuple) else (outcome,)
-        base = dict(zip(outcome_levels, outcome_values))
-        for parameter_pos, parameter in enumerate(parameter_names):
-            records.append({
-                **base,
-                "parameter": parameter,
-                "S1": s1[outcome_pos, parameter_pos],
-                "ST": st[outcome_pos, parameter_pos],
-                "S1_ci_low": s1_low[outcome_pos, parameter_pos],
-                "S1_ci_high": s1_high[outcome_pos, parameter_pos],
-                "ST_ci_low": st_low[outcome_pos, parameter_pos],
-                "ST_ci_high": st_high[outcome_pos, parameter_pos],
-                "response_mean": response_mean[outcome_pos],
-                "response_variance": response_variance[outcome_pos],
-            })
-
-    return pd.DataFrame.from_records(records).set_index([*outcome_levels, "parameter"]).sort_index()
+    responses, frames = {}, []
+    for time in (cfg.horizons or (run.time,)):
+        responses[time] = sobol_response_table(state_df, run, cfg, time)
+        frames.append(_sobol_table(responses[time], time, variants, set(groups), n_base, cfg))
+    result = pd.concat(frames).sort_index()
+    result.attrs["response"] = responses
+    return result
 
 
 def overshoot_plot(ax: Axes, illustration: OvershootIllustration = OvershootIllustration()) -> None:
@@ -1079,7 +1238,7 @@ def plot_influence_matrix(
     influence_matrix: np.ndarray,
     components: pd.Index,
     interventions: pd.Index,
-    config: InfluenceMatrixPlotConfig,
+    config: InfluenceMatrixConfig,
 ) -> list[Figure]:
     figures = []
     plot_matrix = np.array(influence_matrix, dtype=float, copy=True)
@@ -1087,24 +1246,43 @@ def plot_influence_matrix(
         plot_matrix = np.log2(plot_matrix)
 
     for i in range(plot_matrix.shape[-1]):
-        fig, (comp_ax, comp_cmap_ax, total_ax, total_cmap_ax) = plt.subplots(
-            1,
-            4,
-            width_ratios=(plot_matrix.shape[-2] - 1, 0.7, 1, 0.7),
-            figsize=FigureSize("article").inches(),
-            layout="constrained",
-        )
-        figures.append(fig)
+        if config.separate_total:
+            # Original behavior: separate columns for components and total
+            fig, (comp_ax, comp_cmap_ax, total_ax, total_cmap_ax) = plt.subplots(
+                1,
+                4,
+                width_ratios=(plot_matrix.shape[-2] - 1, 0.7, 1, 0.7),
+                figsize=FigureSize("article").inches(),
+                layout="constrained",
+            )
+            figures.append(fig)
 
-        component_values = plot_matrix[:, :-1, i]
-        component_heatmap = _heatmap_with_hatching(comp_ax, component_values, components[:-1], interventions)
+            component_values = plot_matrix[:, :-1, i]
+            component_heatmap = _heatmap_with_hatching(comp_ax, component_values, components[:-1], interventions)
 
-        total_values = plot_matrix[:, [-1], i]
-        total_heatmap = _heatmap_with_hatching(total_ax, total_values, ["total"], interventions, cmap="bwr")
-        plt.setp(total_ax.get_yticklabels(), visible=False)
+            total_values = plot_matrix[:, [-1], i]
+            total_heatmap = _heatmap_with_hatching(total_ax, total_values, ["total"], interventions, cmap="bwr")
+            plt.setp(total_ax.get_yticklabels(), visible=False)
 
-        _configure_influence_colorbar(fig, component_heatmap, comp_cmap_ax, component_values, config.mode, 4)
-        _configure_influence_colorbar(fig, total_heatmap, total_cmap_ax, total_values, config.mode, 4)
+            _configure_influence_colorbar(fig, component_heatmap, comp_cmap_ax, component_values, config.mode, 4)
+            _configure_influence_colorbar(fig, total_heatmap, total_cmap_ax, total_values, config.mode, 4)
+        else:
+            # New behavior: merge total into the grid with single colorbar
+            fig, (comp_ax, comp_cmap_ax) = plt.subplots(
+                1,
+                2,
+                width_ratios=(plot_matrix.shape[-2], 0.7),
+                figsize=FigureSize("article").inches(),
+                layout="constrained",
+                gridspec_kw={"wspace": 0.1},
+            )
+            figures.append(fig)
+
+            # Merge total column into the elements grid
+            all_values = plot_matrix[:, :, i]
+            all_heatmap = _heatmap_with_hatching(comp_ax, all_values, components, interventions)
+
+            _configure_influence_colorbar(fig, all_heatmap, comp_cmap_ax, all_values, config.mode, 4)
 
     return figures
 
@@ -1295,8 +1473,331 @@ def intervention_matrix(
         result.matrix,
         components,
         interventions,
-        InfluenceMatrixPlotConfig(mode=cfg.mode),
+        cfg,
     )
+    return figures
+
+
+# --------------------------------------------------------------------------- #
+# Sobol plots
+# --------------------------------------------------------------------------- #
+# Matrix columns, relative to the row's interaction source -> target. The first five are single parameters
+# (exact indices), the last four are groups (exact if the design has the group blocks).
+SOBOL_ROLE_COLUMNS = ("link pf", "limit (source)", "limit (target)", "time (source)", "time (target)",
+                      "source element", "all pf", "all limits", "all times")
+SOBOL_N_SINGLE_COLUMNS = 5
+
+
+def _sobol_role_parameters(source: str, target: str) -> list[str]:
+    return [f"pf_{source}_to_{target}", f"limits_{source}", f"limits_{target}", f"{source}_time", f"{target}_time",
+            f"element_{source}", "all_pf", "all_limits", "all_time"]
+
+
+def _tex(text: str) -> str:
+    """Escape underscores of parameter names when LaTeX renders the text."""
+    return text.replace("_", r"\_") if plt.rcParams["text.usetex"] else text
+
+
+def _sobol_row_label(key: tuple, row_levels: list[str]) -> str:
+    label = rf"{key[0]} $\to$ {key[-1]}"
+    if "state" in row_levels:
+        state = key[row_levels.index("state")]
+        label = rf"{key[0]} ({'tipped' if state > 0 else 'stable'}) $\to$ {key[-1]}"
+    return label
+
+
+def _sobol_row_order(keys: Iterable[tuple], row_levels: list[str], cfg: SobolConfig) -> list[tuple]:
+    def order(key):
+        source = cfg.sources.index(key[0]) if key[0] in cfg.sources else len(cfg.sources)
+        state = key[row_levels.index("state")] if "state" in row_levels else 0
+        return source, key[-1] == "total", key[-1], state
+    return sorted(keys, key=order)
+
+
+def _sobol_facets(sobol_df: pd.DataFrame, cfg: SobolConfig):
+    """(times, scenarios, scenario level or None, row levels) of a sobol_analysis result."""
+    names = list(sobol_df.index.names)
+    scenario_level = cfg.scenario_level if (cfg.split_scenarios and cfg.scenario_level in names) else None
+    row_levels = [level for level in SOBOL_ROW_LEVELS if level in names]
+    unexpected = [n for n in names if n not in ("time", "parameter", scenario_level, *row_levels)]
+    if unexpected:
+        raise ValueError(f"The Sobol plots need temperature averaged out; found extra index levels {unexpected}.")
+    times = list(sobol_df.index.get_level_values("time").unique())
+    scenarios = list(sobol_df.index.get_level_values(scenario_level).unique()) if scenario_level else [None]
+    return times, scenarios, scenario_level, row_levels
+
+
+def _sobol_select(flat: pd.DataFrame, scenario_level: str | None, scenario) -> pd.DataFrame:
+    return flat if scenario_level is None else flat[flat[scenario_level] == scenario]
+
+
+def _sobol_row_mask(flat: pd.DataFrame, row_levels: list[str], key: tuple) -> np.ndarray:
+    mask = np.ones(len(flat), dtype=bool)
+    for level, value in zip(row_levels, key):
+        mask &= (flat[level] == value).to_numpy()
+    return mask
+
+
+def _sobol_choose_rows(flat: pd.DataFrame, row_levels: list[str], cfg: SobolConfig, n: int) -> list[tuple]:
+    """Interactions to show in detail: cfg.plot_interactions, else the ones with the largest Var(Y)."""
+    variance = flat.groupby(row_levels)["response_variance"].max().dropna()
+    if cfg.plot_interactions is not None:
+        wanted = {tuple(pair) for pair in cfg.plot_interactions}
+        keys = [key for key in variance.index if (key[0], key[-1]) in wanted]
+        return sorted(keys, key=lambda key: -variance[key])[:n]
+    return list(variance[variance >= cfg.min_variance].sort_values(ascending=False).index[:n])
+
+
+def _sobol_top_parameters(flat: pd.DataFrame, row_levels: list[str], key: tuple, k: int, n_min: int = 2) -> list[str]:
+    """
+    The (at most k) single parameters with the largest total-order index (over scenarios) for one interaction.
+    Parameters indistinguishable from the dummy in every scenario are dropped, but at least n_min are returned.
+    """
+    sub = flat[_sobol_row_mask(flat, row_levels, key) & (flat["kind"] == "parameter").to_numpy()
+               & (flat["parameter"] != "dummy").to_numpy()]
+    ranked = sub.groupby("parameter")["ST"].max().dropna().sort_values(ascending=False)
+    significant = sub.groupby("parameter")["significant"].any().reindex(ranked.index).to_numpy(dtype=bool)
+    keep = ranked.index[significant]
+    return list(keep[:k]) if len(keep) >= n_min else list(ranked.index[:max(n_min, len(keep))][:k])
+
+
+def sobol_matrix(sobol_df: pd.DataFrame, run: RunSettings, cfg: SobolConfig | None = None) -> list[Figure]:
+    """
+    Interaction x parameter heatmap of the total-order index, one figure per time, one panel per scenario.
+
+    Rows are interactions (source -> target), columns are the parameters that define the interaction in the
+    model (its own link, limits and timescales of source and target) followed by parameter groups.
+    Hatched: index not distinguishable from the dummy noise floor. Grey: undefined (no such parameter, or
+    Var(Y) < cfg.min_variance). The bar strip shows Var(Y), i.e. how much there is to explain.
+    """
+    cfg = cfg or SobolConfig()
+    times, scenarios, scenario_level, row_levels = _sobol_facets(sobol_df, cfg)
+    figures = []
+    for time in times:
+        flat = sobol_df.xs(time, level="time").reset_index()
+        rows = _sobol_row_order(dict.fromkeys(zip(*[flat[level] for level in row_levels])), row_levels, cfg)
+        if cfg.hide_inert_rows:
+            peak_variance = flat.groupby(row_levels)["response_variance"].max()
+            rows = [key for key in rows if peak_variance[key] >= cfg.min_variance]
+        if not rows:
+            continue
+        n_rows, n_cols = len(rows), len(SOBOL_ROLE_COLUMNS)
+
+        panels = []
+        for scenario in scenarios:
+            records = _sobol_select(flat, scenario_level, scenario).to_dict("records")
+            lookup = {(tuple(r[level] for level in row_levels), r["parameter"]): r for r in records}
+            st = np.full((n_rows, n_cols), np.nan)
+            significant = np.zeros((n_rows, n_cols), dtype=bool)
+            variance = np.full(n_rows, np.nan)
+            for i, key in enumerate(rows):
+                for j, parameter in enumerate(_sobol_role_parameters(key[0], key[-1])):
+                    record = lookup.get((key, parameter))
+                    if record is None:
+                        continue
+                    variance[i] = record["response_variance"]
+                    if record["response_variance"] >= cfg.min_variance:
+                        st[i, j] = record["ST"]
+                        significant[i, j] = bool(record["significant"])
+            panels.append((scenario, st, significant, variance))
+
+        finite = np.concatenate([p[1][np.isfinite(p[1])] for p in panels])
+        vmax = float(np.clip(finite.max(), 0.1, 1.0)) if finite.size else 1.0
+        cmap = plt.get_cmap("YlGnBu").with_extremes(bad="0.88")
+
+        n_panels = len(panels)
+        fig_width, _ = FigureSize("article").inches()
+        fig, axes = plt.subplots(
+            1, 2 * n_panels, sharey=True, width_ratios=[9, 2.2] * n_panels,
+            figsize=(fig_width, max(2.4, 0.17 * n_rows + 1.3)), layout="constrained",
+        )
+        axes = np.atleast_1d(axes)
+        image = None
+        for p, (scenario, st, significant, variance) in enumerate(panels):
+            ax, strip = axes[2 * p], axes[2 * p + 1]
+            image = ax.imshow(np.ma.masked_invalid(st), cmap=cmap, vmin=0.0, vmax=vmax,
+                              aspect="auto", interpolation="none")
+            ax.grid(False)
+            hatch_nan_cells(ax, np.where(np.isfinite(st) & ~significant, np.nan, 0.0), edgecolor="0.4")
+            if cfg.annotate:
+                for i, j in zip(*np.where(np.isfinite(st) & significant & (st >= 0.05))):
+                    ax.text(j, i, f"{st[i, j]:.2f}", ha="center", va="center", fontsize=4.5,
+                            color="w" if st[i, j] > 0.6 * vmax else "k")
+            ax.axvline(SOBOL_N_SINGLE_COLUMNS - 0.5, color="w", lw=1.5)
+            for i in range(1, n_rows):
+                if rows[i][0] != rows[i - 1][0]:
+                    ax.axhline(i - 0.5, color="w", lw=1.5)
+            ax.set_xticks(range(n_cols), labels=SOBOL_ROLE_COLUMNS, rotation=45, ha="right", rotation_mode="anchor")
+            title = f"$t={int(time)}$ a" if scenario is None else f"{scenario}, $t={int(time)}$ a"
+            ax.set_title(title, loc="left", fontsize="medium")
+            fig.set_label(f"t{int(time)}")
+
+            strip.barh(range(n_rows), np.nan_to_num(variance), height=0.7, color="0.45")
+            strip.axvline(cfg.min_variance, color="tab:red", lw=0.6, ls=":")
+            strip.xaxis.set_major_locator(MaxNLocator(2))
+            strip.set_xlabel(r"Var$(Y)$")
+        axes[0].set_yticks(range(n_rows), labels=[_sobol_row_label(key, row_levels) for key in rows])
+        axes[0].set_ylim(n_rows - 0.5, -0.5)
+        fig.colorbar(image, ax=list(axes), location="bottom", shrink=0.4, aspect=30,
+                     label=r"Total-order index $S_T$")
+        figures.append(fig)
+    return figures
+
+
+def sobol_ranking(sobol_df: pd.DataFrame, run: RunSettings, cfg: SobolConfig | None = None) -> list[Figure]:
+    """
+    Ranked parameters per interaction (one panel each, one figure per time): filled dot = S_T, open dot = S_1,
+    whiskers = bootstrap CI of S_T, dotted line = dummy noise floor. S_T - S_1 is the part that only acts
+    through interactions with other parameters. Scenarios share a panel in different colours.
+    """
+    cfg = cfg or SobolConfig()
+    times, scenarios, scenario_level, row_levels = _sobol_facets(sobol_df, cfg)
+    figures = []
+    for time in times:
+        flat = sobol_df.xs(time, level="time").reset_index()
+        keys = _sobol_choose_rows(flat, row_levels, cfg, cfg.n_interactions)
+        if not keys:
+            continue
+        n_cols = min(3, len(keys))
+        n_grid_rows = int(np.ceil(len(keys) / n_cols))
+        fig_width, _ = FigureSize("article").inches()
+        fig, axes = plt.subplots(n_grid_rows, n_cols, figsize=(fig_width, 1.9 * n_grid_rows + 0.5),
+                                 layout="constrained", squeeze=False)
+        for ax, key in zip(axes.flat, keys):
+            top = _sobol_top_parameters(flat, row_levels, key, cfg.top_k)
+            row_mask = _sobol_row_mask(flat, row_levels, key)
+            for j, scenario in enumerate(scenarios):
+                sub = _sobol_select(flat[row_mask], scenario_level, scenario).set_index("parameter")
+                if sub.empty or sub["response_variance"].iloc[0] < cfg.min_variance:
+                    continue
+                color, offset = f"C{j}", (j - (len(scenarios) - 1) / 2) * 0.28
+                y = np.arange(len(top)) + offset
+                rec = sub.loc[top]
+                err = np.nan_to_num(np.clip(np.vstack([rec["ST"] - rec["ST_ci_low"], rec["ST_ci_high"] - rec["ST"]]),
+                                            0, None))
+                ax.hlines(y, rec["S1"], rec["ST"], color=color, lw=0.8)
+                ax.errorbar(rec["ST"], y, xerr=err, fmt="o", ms=3, color=color, lw=0.6, capsize=0)
+                ax.plot(rec["S1"], y, "o", ms=3, mfc="none", color=color, mew=0.6)
+                ax.axvline(sub["noise_floor"].iloc[0], color=color, ls=":", lw=0.7)
+            ax.set_yticks(range(len(top)), labels=[_tex(p) for p in top])
+            ax.set_ylim(len(top) - 0.4, -0.6)
+            ax.set_title(_sobol_row_label(key, row_levels), loc="left", fontsize="medium")
+            ax.set_xlabel("Sobol index")
+        for ax in axes.flat[len(keys):]:
+            ax.set_visible(False)
+        handles = [Line2D([], [], marker="o", color="k", ls="", ms=3, label=r"$S_T$"),
+                   Line2D([], [], marker="o", mfc="none", color="k", ls="", ms=3, label=r"$S_1$"),
+                   Line2D([], [], color="k", ls=":", lw=0.7, label="dummy floor")]
+        if scenario_level:
+            handles += [Line2D([], [], color=f"C{j}", lw=1.5, label=str(s)) for j, s in enumerate(scenarios)]
+        fig.legend(handles=handles, loc="outside lower center", ncols=len(handles), frameon=False)
+        fig.set_label(f"t{int(time)}")
+        figures.append(fig)
+    return figures
+
+
+def sobol_response_curves(
+    sobol_df: pd.DataFrame,
+    run: RunSettings,
+    cfg: SobolConfig | None = None,
+    state_df: pd.DataFrame | None = None,
+    params: pd.DataFrame | None = None,
+) -> list[Figure]:
+    """
+    Direction of the effect, which Sobol indices cannot give: for the strongest interactions and their two most
+    important parameters, binned conditional means of Y (band: 95% CI of the mean) per scenario, plus a 2D
+    map over both parameters (pooled over scenarios). Uses only the independent A and B blocks of the design.
+    Needs the sampled parameters (cfg.params or run.folder/tipping_properties.csv).
+    """
+    cfg = cfg or SobolConfig()
+    params = _load_sobol_params(run, cfg) if params is None else params
+    if params is None:
+        raise ValueError("sobol_response_curves needs the sampled parameters (tipping_properties.csv).")
+    n_base = _sobol_n_base(load_sobol_design_info(cfg.design_info_file))
+    times, scenarios, scenario_level, row_levels = _sobol_facets(sobol_df, cfg)
+    stored = sobol_df.attrs.get("response", {})
+    figures = []
+    for time in times:
+        flat = sobol_df.xs(time, level="time").reset_index()
+        keys = _sobol_choose_rows(flat, row_levels, cfg, cfg.n_curves)
+        if not keys:
+            continue
+        response = stored.get(time)
+        if response is None:
+            if state_df is None:
+                raise ValueError("The response table is not cached in sobol_df.attrs: pass state_df.")
+            response = sobol_response_table(state_df, run, cfg, time)
+
+        fig_width, _ = FigureSize("article").inches()
+        fig, axes = plt.subplots(len(keys), 3, figsize=(fig_width, 1.8 * len(keys) + 0.4),
+                                 layout="constrained", squeeze=False)
+        for row, key in enumerate(keys):
+            y = response.xs(key, level=row_levels)
+            y = y.unstack(scenario_level) if scenario_level else y.to_frame("all")
+            y = y[y.index < 2 * n_base]                      # independent samples (A and B blocks)
+            top = _sobol_top_parameters(flat, row_levels, key, 2)
+            for col, parameter in enumerate(top):
+                ax = axes[row, col]
+                x = params.loc[y.index, parameter]
+                bins = pd.qcut(x, cfg.n_bins, duplicates="drop")
+                centers = x.groupby(bins, observed=True).median().to_numpy()
+                for j, scenario in enumerate(y.columns):
+                    grouped = y[scenario].groupby(bins, observed=True)
+                    mean, sem = grouped.mean().to_numpy(), grouped.sem().to_numpy()
+                    ax.scatter(x, y[scenario], s=1, color=f"C{j}", alpha=0.08, rasterized=True, lw=0)
+                    ax.plot(centers, mean, color=f"C{j}", lw=1.0, label=str(scenario))
+                    ax.fill_between(centers, mean - 1.96 * sem, mean + 1.96 * sem, color=f"C{j}", alpha=0.25, lw=0)
+                if parameter.startswith("pf_"):
+                    ax.set_xscale("log")
+                    ax.xaxis.set_minor_formatter(NullFormatter())
+                ax.set_xlabel(_tex(parameter))
+                if col == 0:
+                    ax.set_ylabel(r"effect $Y$" if cfg.response == "effect" else r"$P$(tipped)")
+                    ax.set_title(_sobol_row_label(key, row_levels), loc="left", fontsize="medium")
+                    if scenario_level:
+                        ax.legend(loc="best")
+            ax = axes[row, 2]
+            if len(top) == 2:
+                pooled = y.mean(axis=1)
+                q1 = pd.qcut(params.loc[y.index, top[0]], 6, labels=False, duplicates="drop")
+                q2 = pd.qcut(params.loc[y.index, top[1]], 6, labels=False, duplicates="drop")
+                grid = pooled.groupby([q2, q1]).mean().unstack().to_numpy()
+                if cfg.response == "effect":
+                    limit = max(float(np.nanmax(np.abs(grid))), 0.05)
+                    kwargs = dict(cmap="RdBu_r", norm=colors.TwoSlopeNorm(0, -limit, limit))
+                else:
+                    kwargs = dict(cmap="viridis", vmin=0, vmax=1)
+                ax.grid(False)
+                image = ax.imshow(grid, origin="lower", aspect="auto", interpolation="none", **kwargs)
+                fig.colorbar(image, ax=ax, label="mean Y" + (" (pooled)" if len(y.columns) > 1 else ""))
+                ax.set_xticks([0, grid.shape[1] - 1], labels=["low", "high"])
+                ax.set_yticks([0, grid.shape[0] - 1], labels=["low", "high"])
+                ax.set_xlabel(_tex(top[0]))
+                ax.set_ylabel(_tex(top[1]))
+            else:
+                ax.set_visible(False)
+        fig.set_label(f"t{int(time)}")
+        figures.append(fig)
+    return figures
+
+
+def sobol_plots(
+    sobol_df: pd.DataFrame,
+    run: RunSettings,
+    cfg: SobolConfig | None = None,
+    state_df: pd.DataFrame | None = None,
+) -> dict[str, list[Figure]]:
+    """All Sobol figures {file stem: [figures per time]}. The response curves are skipped without parameters."""
+    cfg = cfg or SobolConfig()
+    figures = {
+        "sobol_matrix": sobol_matrix(sobol_df, run, cfg),
+        "sobol_ranking": sobol_ranking(sobol_df, run, cfg),
+    }
+    if _load_sobol_params(run, cfg) is not None:
+        figures["sobol_curves"] = sobol_response_curves(sobol_df, run, cfg, state_df=state_df)
+    else:
+        warnings.warn("No sampled parameters found (SobolConfig.params / tipping_properties.csv): "
+                      "skipping the response-curve figure.")
     return figures
 
 
@@ -1332,7 +1833,8 @@ def save_results(
     run: RunSettings,
     influence_cfg: InfluenceMatrixConfig | None = None,
 ) -> list[Path]:
-    """Save everything returned by run_analyses (file stems: state_plot, <mode>, transfer_matrix, sankey)."""
+    """Save everything returned by run_analyses (file stems: state_plot, <mode>, transfer_matrix, sankey,
+    sobol_indices (csv), sobol_matrix, sobol_ranking, sobol_curves)."""
     saved: list[Path] = []
     for name, result in results.items():
         if name == "state_plot":
@@ -1344,6 +1846,16 @@ def save_results(
         elif name == "network_effects":
             saved += save_figure(result[0], run, "transfer_matrix")
             saved += save_figure(result[1], run, "sankey")
+        elif name == "sobol_analysis" and run.output_dir is not None:
+            run.output_dir.mkdir(parents=True, exist_ok=True)      # all analysed times are in one table
+            stem = ",".join(str(part) for part in ("sobol_indices", run.plotname) if part not in (None, ""))
+            path = run.output_dir / f"{stem}.csv"
+            result.to_csv(path)
+            saved.append(path)
+        elif name == "sobol_plot":
+            for stem, figures in result.items():                   # figures are labelled "t<time>"
+                for fig in figures:
+                    saved += save_figure(fig, replace(run, time=None), stem, suffix=fig.get_label() or None)
     return saved
 
 
@@ -1353,7 +1865,7 @@ def show_results(results: dict[str, object]) -> None:
         results["network_effects"][1].show()
 
 
-ANALYSES = ("state_plot", "intervention_matrix", "network_effects", "sobol_analysis")
+ANALYSES = ("state_plot", "intervention_matrix", "network_effects", "sobol_plot")
 
 
 def run_analyses(
@@ -1378,8 +1890,9 @@ def run_analyses(
             results[name] = intervention_matrix(state_df, run, influence_cfg)
         elif name == "network_effects":
             results[name] = network_effects(state_df, run, network_cfg)
-        elif name == "sobol_analysis":
-            results[name] = sobol_analysis(state_df, run, sobol_cfg)
+        elif name == "sobol_plot":
+            sobol_df = sobol_analysis(state_df, run, sobol_cfg)
+            results[name] = sobol_plots(sobol_df, run, sobol_cfg, state_df=state_df)
     return results
 
 def main() -> None:
@@ -1388,14 +1901,15 @@ def main() -> None:
     # ------------------------------------------------------------------ settings
     # Everything you may want to change for a run lives in this block.
     run = RunSettings(
-        folder=Path(r"C:\Users\lukas\Documents\PhD\Paper 1\numerical_data\results\sobol\2026-12-08_trajectories_2"),
+        folder=Path(r"C:\Users\lukas\Documents\PhD\Paper 1\numerical_data\results\intervention\2026-11-26_2_calibration_check"),
         output_dir=Path(r"C:\Users\lukas\Documents\PhD\Paper 1\Paper\figures"),
         plotname="HL",
         time=50000,
         show=True,
         interaction_strength=1.0
     )
-    analyses = ("sobol_analysis",)          # any of: "state_plot", "intervention_matrix", "network_effects"
+    analyses = ("intervention_matrix",)   # any of: "state_plot", "intervention_matrix", "network_effects",
+                                                  # "sobol_plot"
 
     state_plot_cfg = StatePlotConfig(
         plot_value="impact",                  # or "z_score"
@@ -1403,8 +1917,15 @@ def main() -> None:
         overshoot_inset=None,                 # OvershootIllustration() draws the schematic inset
         detail_t_lim=1.0
     )
-    sobol_cfg = SobolConfig()
-    influence_cfg = InfluenceMatrixConfig(mode="ATE")
+    sobol_cfg = SobolConfig(
+        response="effect",                    # "effect": Y(source tipped) - Y(source stable); "state": raw tipped indicator
+        sources=("GIS", "WAIS", "AMOC"),
+        split_scenarios=True,                 # scenario (t_conv: HL/VL) as panels; temperature is averaged over
+        bootstrap=200,
+        # horizons=(1000, 50000),             # one figure per time horizon
+        # plot_interactions=(("GIS", "AMOC"), ("WAIS", "AMOC"), ("AMOC", "WAIS")),   # default: largest Var(Y)
+    )
+    influence_cfg = InfluenceMatrixConfig(mode="PF", separate_total=True)
     network_cfg = NetworkEffectsConfig()
 
     amoc_timing_mode = None             # None, "fixed_cutoff" or "causal_completion" (intervention_matrix)
@@ -1421,7 +1942,7 @@ def main() -> None:
         influence_cfg = replace(influence_cfg, amoc_timing=AmocTiming(timing_df, amoc_timing_mode, amoc_timing_cutoff))
 
     results = run_analyses(state_df, run, analyses, state_plot_cfg, influence_cfg, network_cfg, sobol_cfg)
-    print(results["sobol_analysis"])
+
     save_results(results, run, influence_cfg)
     if run.show:
         show_results(results)
