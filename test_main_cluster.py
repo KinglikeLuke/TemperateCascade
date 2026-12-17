@@ -421,6 +421,7 @@ class TestRunSettings:
         assert run.chunksize == 4
         assert run.startdate is None
         assert run.debugging_mode is False
+        assert run.profiler is False
 
     def test_components_match_build_earth(self, mc):
         from earth_sys.build_earth import COMPONENTS
@@ -433,6 +434,41 @@ class TestRunSettings:
     def test_invalid_trajectory_kind_raises(self, mc):
         with pytest.raises(ValueError, match="temperature_trajectory_kind"):
             mc.RunSettings(temperature_trajectory_kind="bogus")
+
+    def test_profiler_limits_input_to_one_line(self, mc, tmp_path, monkeypatch):
+        """profiler=True runs only the first input-file line, forces one worker, saves nothing."""
+        input_df = pd.DataFrame({"a": [1, 2, 3]})
+        monkeypatch.setattr(mc, "load_input_file", lambda run: input_df)
+        monkeypatch.setattr(mc, "load_limits", lambda run: {})
+        monkeypatch.setattr(mc, "prepare_folder", lambda *a, **k: tmp_path)
+        monkeypatch.setattr(mc, "prepare_temperature_inputs", lambda *a, **k: [])
+        monkeypatch.setattr(mc, "save_progress", lambda *a, **k: None)
+
+        def no_pool(*a, **k):
+            raise AssertionError("profiler must force n_workers=1")
+
+        monkeypatch.setattr(mc.mp, "Pool", no_pool)
+        seen = {}
+
+        def fake_iter_tasks(spec, run, overshoot_cfg, forcing_cfg, simulation_cfg,
+                            temperature_inputs, input_file, limits):
+            seen["input_file"] = input_file
+            return iter(())
+
+        monkeypatch.setattr(mc, "_iter_tasks", fake_iter_tasks)
+        run = mc.RunSettings(profiler=True, n_workers=4)
+        spec = mc.ExperimentSpec(name="x", case_index_names=("intervention", "state", "strength"), cases=())
+        mc.run_model_experiment(spec, run, mc.OvershootConfig(), mc.ForcingConfig(), mc.SimulationConfig())
+        assert len(seen["input_file"]) == 1
+        assert list(seen["input_file"]["a"]) == [1]
+        assert list(tmp_path.iterdir()) == []   # no tipping_properties.csv either
+
+    def test_save_progress_profiler_does_not_save(self, mc, tmp_path):
+        run = mc.RunSettings(profiler=True)
+        tipping_df, timing_df = mc.empty_result_frames(["lhc"])
+        mc.save_progress(tmp_path, tipping_df, timing_df, run)
+        assert not (tmp_path / "dataframe.csv").exists()
+        assert not (tmp_path / "timing_dataframe.csv").exists()
 
 
 class TestOvershootConfig:
