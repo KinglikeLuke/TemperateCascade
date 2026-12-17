@@ -134,7 +134,7 @@ def sample_parameters(n_samples=100, mode="lhs", n_base=4096, dummy=True, seed=N
 
     if mode == "lhs":
         points = qmc.LatinHypercube(d=k, seed=seed).random(n_samples)
-        return pd.DataFrame(_scale(points, names, limits), columns=names)
+        return pd.DataFrame(_scale(points, names, limits), columns=names), None
 
     if mode != "sobol":
         raise ValueError(mode)
@@ -220,9 +220,10 @@ def average_interaction_strengths(df=None):
 # with open(limit_filename, "r") as file:
 #     elements = json.load(file)
 if __name__ == "__main__":
-    mode = "sobol"
+    mode = "lhs"
     s_df, info = sample_parameters(500, mode=mode, n_base = 256)
-    print(f"{len(s_df)} rows: {info['k']} single blocks + {len(info['groups'])} group blocks + A, B")
+    if mode=="sobol":
+        print(f"{len(s_df)} rows: {info['k']} single blocks + {len(info['groups'])} group blocks + A, B")
     s_df.to_csv(f"{mode}_prob.txt", index=False)
     with open(f"{mode}_prob_info.json", "w") as file:
         json.dump(info, file, indent=2)

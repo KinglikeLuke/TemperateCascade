@@ -1,9 +1,11 @@
 # Add modules directory to path
+import functools
 import os
 import sys
 import re
 import json
 import glob
+import cProfile
 from pathlib import Path
 from dataclasses import dataclass
 sys.path.append('')
@@ -33,7 +35,30 @@ COMPONENTS = ("GIS", "AMOC", "WAIS", "Amazonas", "REEF", "AWSI", "PERM", "WAM", 
 #############################CONFIGURATION#######################################
 @dataclass(frozen=True)
 class RunSettings:
-    """Everything chosen once per run and shared by all experiments."""
+    """Everything chosen once per run and shared by all experiments.
+
+    Fields:
+        temperature_trajectory_kind: "forcing" (external projections) or "overshoot"
+            (generated overshoot curves); selects which temperature-input pipeline runs.
+        duration: simulation length in real years (the ODE is integrated over [0, duration]).
+        n_steps: number of output steps; the time grid is linspace(0, duration, n_steps + 1).
+        time_scale: if True, tipping time scales are calibrated per sample
+            (individual_timescales); if False all tipping times are set to 1 year.
+        long_save_name: base directory under which per-experiment result folders are created.
+        limit_filename: JSON with the parameter ranges (limits_*, pf_*, *_time) used by the
+            isolated-intervention logic and the ensemble sampler.
+        input_file: CSV with the sampled ensemble, one row per LHC sample (all earth-system
+            parameter columns).
+        components: all tipping elements the model simulates (the network nodes); the
+            do-intervened subset must come from here.
+        n_workers: number of worker processes; None -> default_n_workers() (env vars / cores).
+        chunksize: chunk size handed to pool.imap for the parallel task stream.
+        startdate: date used in the result-folder name; None -> today's date.
+        debugging_mode: if True, results are not saved and only one worker is used
+            (worker processes cannot be stepped through in a debugger).
+        profiler: if True, only the first line of the input file is run and no
+            results are saved (for cProfile / line_profiler runs).
+    """
     temperature_trajectory_kind: str = "forcing"      # "forcing" | "overshoot"
     duration: int = 50_000                            # simulation length in real years
     n_steps: int = 1_000                              # number of output steps
@@ -46,6 +71,7 @@ class RunSettings:
     chunksize: int = 4
     startdate: str | None = None                      # None -> today's date
     debugging_mode: bool = False
+    profiler: bool = False
 
     def __post_init__(self):
         if self.temperature_trajectory_kind not in {"forcing", "overshoot"}:
@@ -63,6 +89,19 @@ class OvershootConfig:
       - grid:   arange(lo, hi + step/2, step) per axis
       - random: lo + x*(hi - lo), rounded to `*_decimals`
       - flat:   T_0 = T_lim = T_peak over the T_lim range (step T_lim_step), t_conv = 0
+
+    Fields:
+        overshoot_mode: "flat", "random" or "grid" (which sampling strategy to use).
+        T_0: initial temperature; the constant offset of every trajectory (and the value
+            used for non-flat scenarios).
+        T_lim: range of long-term warming limits (degrees C).
+        T_peak: range of peak warming (degrees C).
+        t_conv: range of convergence times (years).
+        n_overshoots: number of trajectories sampled in "random" mode.
+        T_lim_step / T_peak_step / t_conv_step: grid spacing per axis in "grid" mode.
+        T_lim_decimals / T_peak_decimals / t_conv_decimals: rounding of the sampled values
+            in "random" mode (T_lim is rounded to integers for plotting in the T_lim plane).
+        seed: RNG seed for the Latin-hypercube sampler; None -> unseeded (as before).
     """
     overshoot_mode: str = "random"                    # "flat" | "random" | "grid"
     T_0: float = 1.0                                  # initial temperature
@@ -87,7 +126,16 @@ class OvershootConfig:
 
 @dataclass(frozen=True)
 class ForcingConfig:
-    """Loading of external temperature projections (forcing mode)."""
+    """Loading of external temperature projections (forcing mode).
+
+    Fields:
+        projection_path: a projection table file or a directory of tables (csv/txt/tsv/dat).
+        time_column: name of the time column; None -> inferred from the header.
+        temperature_column: temperature column(s); "*" -> every non-time column.
+        time_zero: reference year subtracted from the time axis; None -> the first time value.
+        extrapolation: how the forcing behaves beyond the table: "edge" holds the last value,
+            "linear" continues with the boundary slope.
+    """
     projection_path: Path = Path("temp_input/trajectories")
     time_column: str | None = "timebounds"
     temperature_column: str | None = "*"
@@ -101,7 +149,20 @@ class ForcingConfig:
 
 @dataclass(frozen=True)
 class SimulationConfig:
-    """Numerical settings + experiment definitions (what model_strengths / model_interventions vary)."""
+    """Numerical settings + experiment definitions (what model_strengths / model_interventions vary).
+
+    Fields:
+        solver_method: scipy solve_ivp method used for the network integration.
+        initial_state: starting state of every element (-1 = stable, +1 = tipped).
+        saved_times: time columns kept in dataframe.csv; None -> (1000, run.duration), as before.
+        kk0 / kk1 / kk2: optional coupling switches passed through to earth_network.
+        strengths: coupling strengths; model_strengths sweeps over them, model_interventions
+            uses them as the connection strength of each intervention.
+        interventions: elements that are do-intervened (must be a subset of run.components).
+        intervention_states: states to clamp the intervened element to (-1 stable, +1 tipped).
+        isolated_interventions: if True, each intervention is run in isolation, i.e. only its
+            outgoing links keep their sampled strength and every other link is neutralised.
+    """
     solver_method: str = "LSODA"
     initial_state: float = -1.0
     saved_times: tuple[int, ...] | None = None        # None -> (1000, run.duration), as before
@@ -109,7 +170,7 @@ class SimulationConfig:
     kk1: int = 1
     kk2: int = 1
     strengths: tuple[float, ...] = (1.0,)              # coupling strengths
-    interventions: tuple[str, ...] = ("GIS", "WAIS", "AMOC")   # do-intervened subset of run.components
+    interventions: tuple[str, ...] = COMPONENTS   # do-intervened subset of run.components
     intervention_states: tuple[int, ...] = (-1, 1)
     isolated_interventions: bool = False
 
@@ -368,10 +429,12 @@ def run_model_experiment(spec: ExperimentSpec, run: RunSettings, overshoot_cfg: 
     simulation_cfg = simulation_cfg or SimulationConfig()
     n_workers = n_workers or run.n_workers or default_n_workers()
     chunksize = chunksize or run.chunksize
-    if run.debugging_mode:
-        n_workers = 1  # worker processes can't be stepped through in a debugger
+    if run.debugging_mode or run.profiler:
+        n_workers = 1  # worker processes can't be stepped through or profiled
 
     input_file = load_input_file(run)
+    if run.profiler:
+        input_file = input_file.head(1)  # profile a single input line only
     limits = load_limits(run)
     folder = prepare_folder(spec.name, run, forcing_cfg)
     tipping_df, timing_df = empty_result_frames(spec.index_names)
@@ -412,7 +475,8 @@ def run_model_experiment(spec: ExperimentSpec, run: RunSettings, overshoot_cfg: 
         flush()
     progress.close()
     save_progress(folder, tipping_df, timing_df, run)
-    input_file.to_csv(f"{folder}/tipping_properties.csv")
+    if not (run.debugging_mode or run.profiler):
+        input_file.to_csv(f"{folder}/tipping_properties.csv")
     print("Finish")
 
 
@@ -476,7 +540,7 @@ def record_case_results(base_index, node_dict, state_results, tip_times, state_o
 
 
 def save_progress(folder, tipping_df, timing_df, run: RunSettings):
-    if run.debugging_mode:
+    if run.debugging_mode or run.profiler:
         return
     if not os.path.isdir(folder):
         os.makedirs(folder)
@@ -584,11 +648,12 @@ def main():
         chunksize=4,
         startdate=None,
         debugging_mode=sys.monitoring.get_tool(sys.monitoring.DEBUGGER_ID) is not None,
+        profiler=True#"--profiler" in sys.argv,
     )
     overshoot_cfg = OvershootConfig(overshoot_mode="random")
     forcing_cfg = ForcingConfig()
     simulation_cfg = SimulationConfig()
-    model_interventions(run, overshoot_cfg, forcing_cfg, simulation_cfg, experiment_name="sobol")
+
 
 
 if __name__ == "__main__":
