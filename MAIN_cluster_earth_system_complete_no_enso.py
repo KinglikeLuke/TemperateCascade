@@ -5,7 +5,6 @@ import sys
 import re
 import json
 import glob
-import cProfile
 from pathlib import Path
 from dataclasses import dataclass
 sys.path.append('')
@@ -653,6 +652,7 @@ def main():
     overshoot_cfg = OvershootConfig(overshoot_mode="random")
     forcing_cfg = ForcingConfig()
     simulation_cfg = SimulationConfig()
+    model_interventions(run, overshoot_cfg, forcing_cfg, simulation_cfg,experiment_name="sobol")
 
 
 

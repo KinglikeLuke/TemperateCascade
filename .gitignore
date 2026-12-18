@@ -245,3 +245,6 @@ medium.csv
 /calibrations/timing_calibration_results.json
 /golden/timing_dataframe.csv
 /.idea/vcs.xml
+benchmark/benchmark_input.csv
+golden/overshoot_dataframe.csv
+golden/overshoot_timing_dataframe.csv

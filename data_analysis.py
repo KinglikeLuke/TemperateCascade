@@ -207,12 +207,6 @@ class SobolConfig:
 
 
 @dataclass(frozen=True)
-class InfluenceMatrixPlotConfig:
-    mode: str = "ATE"
-    separate_total: bool = False
-
-
-@dataclass(frozen=True)
 class NetworkTransition:
     intervention: str
     component: str
@@ -1895,18 +1889,46 @@ def run_analyses(
             results[name] = sobol_plots(sobol_df, run, sobol_cfg, state_df=state_df)
     return results
 
+def pick_folder_gui() -> Path | None:
+    """Open a GUI dialog to pick a folder. Returns None if cancelled."""
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+        root = tk.Tk()
+        root.withdraw()  # Hide the main window
+        root.attributes("-topmost", True)  # Bring dialog to front
+        folder = filedialog.askdirectory(
+            title="Select folder",
+            initialdir=r"C:\Users\lukas\Documents\PhD\Paper 1\numerical_data\results",
+        )
+        root.destroy()
+        return Path(folder) if folder else None
+    except (tk.TclError, ImportError):
+        # GUI not available (e.g., headless environment)
+        return None
+
+
 def main() -> None:
     apply_paper_style()
 
     # ------------------------------------------------------------------ settings
     # Everything you may want to change for a run lives in this block.
+    # Set folder=None to open a GUI dialog for folder selection
+    folder_path = None  # Path(r"C:\Users\lukas\Documents\PhD\Paper 1\numerical_data\results\intervention\2026-11-26_2_calibration_check")
+    
+    # Use GUI folder picker if no path is set
+    if folder_path is None or not folder_path.exists():
+        folder_path = pick_folder_gui()
+        if folder_path is None:
+            raise ValueError("No folder selected and no default path available")
+    
     run = RunSettings(
-        folder=Path(r"C:\Users\lukas\Documents\PhD\Paper 1\numerical_data\results\intervention\2026-11-26_2_calibration_check"),
+        folder=folder_path,
         output_dir=Path(r"C:\Users\lukas\Documents\PhD\Paper 1\Paper\figures"),
         plotname="HL",
         time=50000,
         show=True,
-        interaction_strength=1.0
+        interaction_strength=0.0
     )
     analyses = ("intervention_matrix",)   # any of: "state_plot", "intervention_matrix", "network_effects",
                                                   # "sobol_plot"
